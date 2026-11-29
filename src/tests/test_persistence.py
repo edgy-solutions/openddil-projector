@@ -435,3 +435,25 @@ def test_labelled_append_retries_an_outage_and_never_returns_a_refusal(
     pool._pool = _FakePool()
     assert asyncio.run(pool.execute(_band_write())) == "inserted"
     assert len(delays) == 3
+
+
+def test_cm_state_unlabelled_write_updates_both_label_columns():
+    from handlers import get_handler
+    write = get_handler("cm_state")(
+        "x", {"asset_id": "x", "edge_id": "e", "region_id": "r",
+              "originator_nation": ""})
+    sql = PostgresPool.build_sql(write)
+    assert '"originator_nation" = EXCLUDED."originator_nation"' in sql
+    assert '"releasable_to" = EXCLUDED."releasable_to"' in sql
+    values = dict(zip(write.row.keys(), PostgresPool._bind_values(write)))
+    assert values["originator_nation"] is None
+    assert values["releasable_to"] is None
+
+
+def test_cm_state_write_with_no_label_key_names_neither_column():
+    from handlers import get_handler
+    write = get_handler("cm_state")(
+        "x", {"asset_id": "x", "edge_id": "e", "region_id": "r"})
+    sql = PostgresPool.build_sql(write)
+    assert "originator_nation" not in sql
+    assert "releasable_to" not in sql

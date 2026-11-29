@@ -267,6 +267,8 @@ def resolve_provenance_from_top_level(envelope: dict, asset_id: str,
 # counts them. Substituting "" or "UNKNOWN" here would produce a
 # labelled-LOOKING row that no policy could ever release and no gate would
 # ever flag — the worst of both, and undetectable once written.
+# One table also clears: asset_cm_state, on a record that states an empty
+# nation (handlers/cm_state.py).
 #
 # One exception, a carry and not a derivation: element rows take the asset's
 # own ingress stamp from telemetry_latest_state at write, because the element
