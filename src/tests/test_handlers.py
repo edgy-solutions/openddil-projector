@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from datetime import datetime
 
+import pytest
+
 from handlers import get_handler
 from persistence import Revive
 from handlers.base import (
@@ -760,6 +762,41 @@ def test_cm_state_absent_labels_stay_absent():
     decoded = {"asset_id": "x", "edge_id": "edge-01", "region_id": "region-east"}
     write = get_handler("cm_state")("x", decoded)
     assert "originator_nation" not in write.row
+
+
+def _cm(**over):
+    return {"asset_id": "x", "edge_id": "edge-01", "region_id": "region-east",
+            **over}
+
+
+@pytest.mark.parametrize("nation", ["", None])
+def test_cm_state_stated_empty_nation_clears_both_labels(nation):
+    write = get_handler("cm_state")("x", _cm(originator_nation=nation))
+    assert write.row["originator_nation"] is None
+    assert write.row["releasable_to"] is None
+
+
+def test_cm_state_stated_empty_nation_with_releasable_clears_both():
+    write = get_handler("cm_state")(
+        "x", _cm(originator_nation="", releasable_to=["BDR"]))
+    assert write.row["originator_nation"] is None
+    assert write.row["releasable_to"] is None
+
+
+def test_cm_state_nation_with_empty_releasable_stays_labelled():
+    write = get_handler("cm_state")(
+        "x", _cm(originator_nation="ATL", releasable_to=[]))
+    assert write.row["originator_nation"] == "ATL"
+    assert write.row["releasable_to"] == []
+
+
+def test_cm_state_labelled_then_empty_then_labelled():
+    h = get_handler("cm_state")
+    rows = [h("x", _cm(originator_nation="ATL", releasable_to=["BDR"])).row,
+            h("x", _cm(originator_nation="", releasable_to=[])).row,
+            h("x", _cm(originator_nation="ATL", releasable_to=["BDR"])).row]
+    got = [(r["originator_nation"], r["releasable_to"]) for r in rows]
+    assert got == [("ATL", ["BDR"]), (None, None), ("ATL", ["BDR"])]
 
 
 def test_label_columns_are_never_jsonb():

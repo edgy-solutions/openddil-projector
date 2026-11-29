@@ -56,6 +56,17 @@ def _enum_name(enum_type: Any, value: Any, default: str) -> str:
         return str(value)
 
 
+def _labels(decoded: dict[str, Any]) -> dict[str, Any]:
+    # The row mirrors the CM record, so a record that states no nation clears
+    # the row's labels. NULL and never "": the completeness gate counts NULL
+    # and deny-unlabeled hides it. A message without the key says nothing and
+    # changes nothing. The projector still decides no label.
+    labels = releasability_from(decoded)
+    if labels or "originator_nation" not in decoded:
+        return labels
+    return {"originator_nation": None, "releasable_to": None}
+
+
 def handle(key: str, decoded: dict[str, Any]) -> Write | None:
     asset_id = decoded.get("asset_id") or key
     if not asset_id:
@@ -71,9 +82,10 @@ def handle(key: str, decoded: dict[str, Any]) -> Write | None:
         # ADR-0029 §3. asset-cm-state is JSON, not proto (ADR-0018), and
         # cm-service stamps origin at the TOP LEVEL rather than in a nested
         # provenance block. The labels follow that same shape, so the
-        # envelope itself is what carries them — passed to the shared helper
-        # so the absence semantics stay identical across all five tables.
-        **releasability_from(decoded),
+        # envelope itself is what carries them. A labelled envelope goes
+        # through the shared helper; a stated empty nation clears the row,
+        # which only this table does (_labels above).
+        **_labels(decoded),
         "baseline_id": decoded.get("baseline_id"),
         "lifecycle": _enum_name(
             _LIFECYCLE, decoded.get("lifecycle"), "LIFECYCLE_UNSPECIFIED"
