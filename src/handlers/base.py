@@ -13,6 +13,9 @@ The helpers here cover the recurring proto-JSON quirks:
 """
 from __future__ import annotations
 
+import base64
+import binascii
+import json
 import os
 from datetime import datetime, timezone
 from typing import Any, Callable
@@ -286,15 +289,58 @@ def releasability_from(provenance_dict: dict | None) -> dict[str, Any]:
     "the projector said null" in the generated SQL, which matters when
     reading a failing UPSERT."""
     prov = provenance_dict or {}
+    # The declared label (Provenance.label, ADR-0055) is CARRIED beside the
+    # nation pair and is not dropped when the nation is absent: a label with
+    # no nation is a record the store must refuse (label_columns_mismatch),
+    # and dropping it here would turn that refusal into a silent unlabelled
+    # row. The projector never computes or verifies a key; the store does.
+    carried = label_from(prov)
     nation = prov.get("originator_nation") or ""
     if not nation:
-        return {}
+        return carried
     releasable = prov.get("releasable_to") or []
     # A declared nation with no additional release is the common coalition
     # posture, not a defect: the originator's own access comes from the
     # first clause of the §4 filter. Store [] rather than NULL so the row is
     # LABELLED on both columns and the gate can tell the two apart.
-    return {"originator_nation": nation, "releasable_to": list(releasable)}
+    return {"originator_nation": nation, "releasable_to": list(releasable),
+            **carried}
+
+
+def label_from(provenance_dict: dict | None) -> dict[str, Any]:
+    """Provenance.label -> {"label_key", "label"} row columns, else {}.
+
+    {} (nothing changes) when there is no label member, it is not a dict, or
+    it has no non-empty `key`: that is every record today. Otherwise the
+    body (base64 of the canonical JSON, as MessageToDict renders a proto
+    `bytes`) is decoded to a dict. A body that cannot be decoded is still
+    written, as the sentinel {"undecodable": <step>}: the store's BEFORE
+    trigger refuses that body as `body_malformed`, so the refusal is counted
+    in the store too, and the row is not silently lost here. Never raises;
+    the log carries the step and a count, never the value."""
+    prov = provenance_dict if isinstance(provenance_dict, dict) else {}
+    label = prov.get("label")
+    if not isinstance(label, dict):
+        return {}
+    key = label.get("key")
+    if not isinstance(key, str) or not key:
+        return {}
+    step = "base64"
+    try:
+        raw = base64.b64decode(label.get("body") or "", validate=True)
+        step = "utf8"
+        text = raw.decode("utf-8")
+        step = "json"
+        body = json.loads(text)
+        step = "not_object"
+        if not isinstance(body, dict):
+            raise TypeError("not an object")
+    except (binascii.Error, ValueError, TypeError, AttributeError):
+        # Counted on the refused-rows surface under handler "label_from":
+        # the row itself is still written; only its label is refused.
+        refuse_row("label_from", "label_body_undecodable", f"step={step}")
+        return {"label_key": key, "label": {"undecodable": step}}
+    return {"label_key": key, "label": body}
 
 
 def _label_source(decoded: dict[str, Any]) -> dict[str, Any]:

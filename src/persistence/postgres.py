@@ -367,7 +367,11 @@ class PostgresPool:
     def _bind_values(write: Write) -> list[Any]:
         values: list[Any] = []
         for col, val in write.row.items():
-            if col in write.jsonb_columns and val is not None:
+            # `label` is jsonb on every table that carries it, and handlers
+            # splat it in through releasability_from without naming it in
+            # jsonb_columns, so a dict there is always encoded.
+            if val is not None and (col in write.jsonb_columns
+                                    or (col == "label" and isinstance(val, dict))):
                 values.append(json.dumps(val))
             else:
                 values.append(val)
