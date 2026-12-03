@@ -28,6 +28,7 @@ DEFAULT_CONFIG_PATH = "/app/src/config/projector_config.yaml"
 #   asset_fielding            ADR-0050: declare-and-expect, fielding
 #   asset_declaration_history replaced declarations (no mapping; written by
 #                             the asset_declaration upsert, never pruned)
+#   site_declaration          ADR-0055: site declarations, withdrawn ones too
 # NOT here, on purpose: parts_availability and the region_* rollups are
 # refreshed tables (each write replaces the last), not records.
 NEVER_PRUNED_TABLES = frozenset({
@@ -40,6 +41,7 @@ NEVER_PRUNED_TABLES = frozenset({
     "asset_correlation",
     "asset_fielding",
     "asset_declaration_history",
+    "site_declaration",
 })
 
 
@@ -152,6 +154,12 @@ def load_config(path: Path | None = None) -> Config:
                 and env_ttl_override is not None):
             # 0 disables; positive value overrides whatever yaml said.
             asset_ttl = env_ttl_override if env_ttl_override > 0 else None
+        # A mapping whose topic is new can name the env var that turns it on.
+        # Without "1" there it is not loaded, so nothing subscribes to a topic
+        # the deployment has not created. The checks above still apply.
+        gate = entry.get("enabled_by_env")
+        if gate is not None and os.getenv(gate, "") != "1":
+            continue
         mappings.append(
             Mapping(
                 topic=entry["topic"],

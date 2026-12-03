@@ -176,6 +176,17 @@ mappings:
     decode_as: json
     mode: upsert
 
+  # Site declarations (ADR-0055 section 1a). Loaded only with
+  # PROJECTOR_SITE_DECLARATIONS=1: the topic and the table come first.
+  # Never pruned.
+  - topic: site-declarations
+    handler: site_declaration
+    table: site_declaration
+    consumer_group: projector-site-declaration
+    decode_as: json
+    mode: upsert
+    enabled_by_env: PROJECTOR_SITE_DECLARATIONS
+
   - topic: asset-telemetry-windows
     handler: telemetry_windows
     table: asset_telemetry_windows
