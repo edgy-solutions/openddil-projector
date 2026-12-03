@@ -65,7 +65,7 @@ Environment variables:
 | `KAFKA_BROKERS` | `redpanda-edge:9092` | Kafka bootstrap servers |
 | `POSTGRES_DSN` | `postgres://postgres:password@postgres-hq:5432/openddil` | Postgres connection string |
 | `PROJECTOR_CONFIG` | `/app/src/config/projector_config.yaml` | Config file path |
-| `PROJECTOR_DECLARATION_DIMS` | unset (off) | `1` carries `dims` and `declared_under` on asset_declaration rows |
+| `PROJECTOR_DECLARATION_DIMS` | unset (off) | `1` carries `dims` and `declared_under` on asset_declaration rows, accepts `source: amend-dims` (with `reason`) and archives replaced rows to asset_declaration_history |
 | `METRICS_PORT` | `8084` | Prometheus port |
 | `RATE_LIMIT_PER_SEC` | `10` | Per-asset UPSERT coalescing threshold |
 | `LOG_LEVEL` | `INFO` | Log level |
