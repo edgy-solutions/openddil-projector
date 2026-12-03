@@ -26,6 +26,8 @@ DEFAULT_CONFIG_PATH = "/app/src/config/projector_config.yaml"
 #   asset_declaration         ADR-0050: declare-and-expect, declared assets
 #   asset_correlation         ADR-0050: declare-and-expect, correlations
 #   asset_fielding            ADR-0050: declare-and-expect, fielding
+#   asset_declaration_history replaced declarations (no mapping; written by
+#                             the asset_declaration upsert, never pruned)
 # NOT here, on purpose: parts_availability and the region_* rollups are
 # refreshed tables (each write replaces the last), not records.
 NEVER_PRUNED_TABLES = frozenset({
@@ -37,6 +39,7 @@ NEVER_PRUNED_TABLES = frozenset({
     "asset_declaration",
     "asset_correlation",
     "asset_fielding",
+    "asset_declaration_history",
 })
 
 

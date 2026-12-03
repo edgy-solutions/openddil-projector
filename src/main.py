@@ -40,7 +40,7 @@ from edge_buffer_monitor import edge_buffer_loop
 from effector_declared_load import DeclaredLoadConfigError, load_declared_load
 from effector_sweep import effector_sweep_loop
 from munition_track_sweep import munition_track_sweep_loop
-from handlers import get_handler
+from handlers import asset_declaration, get_handler
 from handlers.asset_element_telemetry import (
     ENV_VAR as ELEMENT_STATE_ENV,
     ElementStateConfigError,
@@ -156,6 +156,11 @@ class ConsumerWorker:
         """For compacted (upsert) topics, keep only the last message per key
         within the batch. Append topics keep every message."""
         if self.mapping.mode != "upsert":
+            return batch
+        if (self.mapping.table == "asset_declaration"
+                and asset_declaration.DECLARATION_DIMS):
+            # Each record may replace the one before it and so belongs in
+            # the history; the last-wins collapse would drop the first.
             return batch
         # dict preserves insertion order; re-inserting a key moves the value
         # but Python keeps original position — fine, we only need last value.
