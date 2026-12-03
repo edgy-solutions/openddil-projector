@@ -69,6 +69,36 @@ def test_decodable_label_is_not_counted():
     assert _undecodable() == before
 
 
+@pytest.mark.parametrize("label", [
+    {"key": "refused:dimension_missing", "body": ""},
+    {"key": "refused:dimension_missing"},
+    # A body beside a refusal is not a label.
+    {"key": "refused:dimension_missing", "body": _b64(b'{"v":2}')},
+], ids=["empty", "absent", "with-body"])
+def test_a_refused_stamp_is_a_refused_key_with_no_body(label):
+    before = refused_rows()
+    got = releasability_from({"originator_nation": "ATL", "releasable_to": ["BDR"], "label": label})
+    # `label` is present and None: an update of a labelled row clears its body.
+    assert got == {"originator_nation": "ATL", "releasable_to": ["BDR"],
+                   "label_key": "refused:dimension_missing", "label": None}
+    after = refused_rows()
+    name = "label_from:stamp_dimension_missing"
+    assert after[name] == before.get(name, 0) + 1
+    assert {k: v for k, v in after.items() if k != name} == {k: v for k, v in before.items() if k != name}
+
+
+def test_a_refused_stamp_with_no_nation_keeps_the_refusal():
+    assert releasability_from({"label": {"key": "refused:dimension_missing", "body": ""}}) == {
+        "label_key": "refused:dimension_missing", "label": None}
+
+
+@pytest.mark.parametrize("reason", ["", "H1 H2", "Dimension", "x" * 64, "a\nb", "a\n", "{}"])
+def test_a_malformed_reason_stays_refused_and_is_not_written(reason, caplog):
+    got = label_from({"label": {"key": "refused:" + reason, "body": ""}})
+    assert got == {"label_key": "refused:reason_malformed", "label": None}
+    assert len(reason) < 4 or reason not in caplog.text
+
+
 def test_releasability_without_label_is_exactly_todays_dict():
     prov = {"originator_nation": "ATL", "releasable_to": ["BDR"]}
     assert releasability_from(prov) == {
