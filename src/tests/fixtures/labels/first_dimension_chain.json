@@ -1,0 +1,170 @@
+{
+  "cases": [
+    {
+      "dims": {
+        "data_rights_holder": [
+          "H1"
+        ]
+      },
+      "expect": {
+        "body": {
+          "dims": {
+            "data_rights_holder": [
+              "H1"
+            ],
+            "nation": {
+              "author": [
+                "ATL"
+              ],
+              "release": null
+            }
+          },
+          "policy": "urn:oid:1.3.6.1.4.1.32473.2",
+          "v": 2
+        },
+        "label_key": "lk2:a20203386963ccb7f16ef33e4c8676b974b2608548142a8535328d575df89dbb"
+      },
+      "name": "h1_only",
+      "originator_nation": "ATL",
+      "releasable_to": null
+    },
+    {
+      "dims": {
+        "data_rights_holder": []
+      },
+      "expect": {
+        "body": {
+          "dims": {
+            "data_rights_holder": [],
+            "nation": {
+              "author": [
+                "ATL"
+              ],
+              "release": [
+                "BDR"
+              ]
+            }
+          },
+          "policy": "urn:oid:1.3.6.1.4.1.32473.2",
+          "v": 2
+        },
+        "label_key": "lk2:4702adc6599f848f08487e83af32cc68be51ac45f333bb9e5e113724b271cefc"
+      },
+      "name": "release_bdr_no_holder",
+      "originator_nation": "ATL",
+      "releasable_to": [
+        "BDR"
+      ]
+    },
+    {
+      "dims": {},
+      "expect": {
+        "dimension": "data_rights_holder",
+        "no_key": "dimension_missing"
+      },
+      "name": "holder_missing",
+      "originator_nation": "ATL",
+      "releasable_to": []
+    },
+    {
+      "dims": {
+        "data_rights_holder": [
+          "H9"
+        ]
+      },
+      "expect": {
+        "dimension": "data_rights_holder",
+        "no_key": "value_out_of_vocabulary"
+      },
+      "name": "holder_out_of_vocabulary",
+      "originator_nation": "ATL",
+      "releasable_to": []
+    },
+    {
+      "dims": {
+        "data_rights_holder": [
+          "H1"
+        ],
+        "level": [
+          "x"
+        ]
+      },
+      "expect": {
+        "dimension": "level",
+        "no_key": "dimension_undeclared"
+      },
+      "name": "level_undeclared",
+      "originator_nation": "ATL",
+      "releasable_to": []
+    },
+    {
+      "dims": {
+        "nation": [
+          "ATL"
+        ]
+      },
+      "expect": {
+        "dimension": "nation",
+        "no_key": "dimension_undeclared"
+      },
+      "name": "nation_in_dims",
+      "originator_nation": "ATL",
+      "releasable_to": []
+    }
+  ],
+  "policy_file": "policy-first-dimension.yaml",
+  "viewers": [
+    {
+      "admitted": [
+        "release_bdr_no_holder",
+        "h1_only"
+      ],
+      "name": "atl_h1",
+      "viewer": {
+        "data_rights_holder": [
+          "H1"
+        ],
+        "nation": [
+          "ATL"
+        ]
+      }
+    },
+    {
+      "admitted": [
+        "release_bdr_no_holder"
+      ],
+      "name": "atl_no_holder",
+      "viewer": {
+        "nation": [
+          "ATL"
+        ]
+      }
+    },
+    {
+      "admitted": [
+        "release_bdr_no_holder"
+      ],
+      "name": "bdr_h1",
+      "viewer": {
+        "data_rights_holder": [
+          "H1"
+        ],
+        "nation": [
+          "BDR"
+        ]
+      }
+    },
+    {
+      "admitted": [],
+      "name": "crd_h1",
+      "viewer": {
+        "data_rights_holder": [
+          "H1"
+        ],
+        "nation": [
+          "CRD"
+        ]
+      }
+    }
+  ]
+}

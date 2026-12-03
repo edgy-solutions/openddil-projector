@@ -8,11 +8,18 @@ Wire shape (JSON): `asset_id`, `serial` (or null), `unit`,
 `declared_by`, `declared_at` (RFC3339), `source` ("declare" |
 "expect-confirm"), `edge_id`, `region_id` (or null), `owning_tier`.
 
+With PROJECTOR_DECLARATION_DIMS=1 (default off) two more optional members
+are carried: `dims` (object, no `nation` key, each value a string or a list
+of strings; stored as jsonb, absent -> NULL, never []) and `declared_under`
+(string, absent/empty -> NULL). Lists are stored as given; the door sorts.
+With the gate off the row has neither key.
+
 `serial` and `baseline_id` of null / "" / "none" are stored as NULL.
 Not pruned: the table has no asset_ttl_hours entry.
 """
 from __future__ import annotations
 
+import os
 from typing import Any
 
 from persistence import Write
@@ -21,6 +28,8 @@ from .base import now_utc, parse_timestamp, refuse_row
 
 TABLE = "asset_declaration"
 LABEL = "asset_declaration"
+# Read once at import, like the other env settings in handlers/base.py.
+DECLARATION_DIMS = os.getenv("PROJECTOR_DECLARATION_DIMS", "") == "1"
 SOURCES = ("declare", "expect-confirm")
 _REQUIRED = ("asset_id", "unit", "originator_nation", "declared_by",
              "edge_id", "owning_tier")
@@ -62,6 +71,27 @@ def validate_declaration(decoded: dict[str, Any], label: str):
     return declared_at, [str(r) for r in releasable]
 
 
+def _checked_dims(decoded: dict[str, Any], label: str):
+    """(ok, dims). dims is None when absent; ok False after refusing. The
+    detail names offending keys only, never values."""
+    dims = decoded.get("dims")
+    if dims is None:
+        return True, None
+    if not isinstance(dims, dict):
+        refuse_row(label, "bad_dims", "dims is not an object")
+        return False, None
+    if "nation" in dims:
+        refuse_row(label, "bad_dims", "dims carries key 'nation'")
+        return False, None
+    for name, value in dims.items():
+        ok = isinstance(value, str) or (
+            isinstance(value, list) and all(isinstance(v, str) for v in value))
+        if not ok:
+            refuse_row(label, "bad_dims", f"dims key {name!r} not str/list[str]")
+            return False, None
+    return True, dims
+
+
 def handle(key: str, decoded: dict[str, Any]) -> Write | None:
     checked = validate_declaration(decoded, LABEL)
     if checked is None:
@@ -82,5 +112,14 @@ def handle(key: str, decoded: dict[str, Any]) -> Write | None:
         "owning_tier": decoded["owning_tier"],
         "updated_at": now_utc(),
     }
+    if DECLARATION_DIMS:
+        ok, dims = _checked_dims(decoded, LABEL)
+        if not ok:
+            return None
+        # NULL, never {} or []: an absent dimension is not an empty one, and
+        # a redeclaration without dims must overwrite (not keep) stale dims.
+        row["dims"] = dims
+        row["declared_under"] = none_if_unset(decoded.get("declared_under"))
     return Write(table=TABLE, mode="upsert",
-                 key_columns=["asset_id"], row=row)
+                 key_columns=["asset_id"], row=row,
+                 jsonb_columns={"dims"} if DECLARATION_DIMS else set())
