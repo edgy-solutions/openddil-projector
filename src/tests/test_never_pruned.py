@@ -20,6 +20,7 @@ EXPECTED = {
     "failure_episodes", "failure_episodes_withheld", "effector_launch",
     "effector_resupply", "munition_track", "asset_declaration",
     "asset_correlation", "asset_fielding", "asset_declaration_history",
+    "site_declaration",
 }
 
 
