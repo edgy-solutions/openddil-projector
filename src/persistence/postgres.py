@@ -125,6 +125,12 @@ class Write:
 LABELLED_APPEND_OUTCOMES = (
     "inserted", "duplicate", "no_label_record", "label_record_unlabelled")
 LABEL_COLUMNS = ("originator_nation", "releasable_to")
+# Off (default): the labelled append copies only the nation pair from the tier
+# record. On: it also copies label_key and label, for a store that has those
+# columns on the target table (stack migration, PR #8). The environment is
+# read at import; the SQL builder looks the attribute up at each call.
+PROJECTOR_LABEL_APPEND = os.getenv("PROJECTOR_LABEL_APPEND", "") == "1"
+LABEL_BODY_COLUMNS = ("label_key", "label")
 
 
 ELEMENT_STATE_COLUMNS = (
@@ -272,6 +278,11 @@ class PostgresPool:
                 raise ValueError(
                     "Write.labels_from_record rows must not carry "
                     "originator_nation / releasable_to: the record labels them")
+            if PROJECTOR_LABEL_APPEND and any(
+                    c in write.row for c in LABEL_BODY_COLUMNS):
+                raise ValueError(
+                    "Write.labels_from_record rows must not carry "
+                    "label_key / label: the record labels them")
         placeholders = [f"${i + 1}" for i in range(len(cols))]
         col_list = ", ".join(f'"{c}"' for c in cols)
         val_list = ", ".join(placeholders)
@@ -285,13 +296,23 @@ class PostgresPool:
             # say which outcome it was: no record, unlabelled record,
             # inserted, or (record labelled, nothing inserted) a replay.
             asset_param = f"${len(cols) + 1}"
+            if PROJECTOR_LABEL_APPEND:
+                lab_cols = "originator_nation, releasable_to, label_key, label"
+                ins_cols = '"originator_nation", "releasable_to", "label_key", "label"'
+                sel_cols = ("lab.originator_nation, "
+                            "COALESCE(lab.releasable_to, '{}'::text[]), "
+                            "lab.label_key, lab.label")
+            else:
+                lab_cols = "originator_nation, releasable_to"
+                ins_cols = '"originator_nation", "releasable_to"'
+                sel_cols = ("lab.originator_nation, "
+                            "COALESCE(lab.releasable_to, '{}'::text[])")
             return (
-                "WITH lab AS (SELECT originator_nation, releasable_to "
+                f"WITH lab AS (SELECT {lab_cols} "
                 f'FROM "telemetry_latest_state" WHERE "asset_id" = {asset_param}), '
                 f'ins AS (INSERT INTO "{write.table}" ({col_list}, '
-                '"originator_nation", "releasable_to") '
-                f"SELECT {val_list}, lab.originator_nation, "
-                "COALESCE(lab.releasable_to, '{}'::text[]) FROM lab "
+                f"{ins_cols}) "
+                f"SELECT {val_list}, {sel_cols} FROM lab "
                 "WHERE COALESCE(lab.originator_nation, '') <> '' "
                 f"ON CONFLICT ({conflict}) DO NOTHING RETURNING 1) "
                 "SELECT (SELECT count(*) FROM lab) AS lab_rows, "
