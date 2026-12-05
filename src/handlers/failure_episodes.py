@@ -30,7 +30,7 @@ from persistence import PostgresPool
 from persistence.postgres import PostgresWriteError
 from vendor.openddil_labels.lk1 import compile_lk1
 
-from .base import _REFUSE_WARN_WINDOW_S, now_utc, refuse_row
+from .base import _REFUSE_WARN_WINDOW_S, label_from, now_utc, refuse_row
 
 log = logging.getLogger("projector.handlers.failure_episodes")
 _conflict_last_warn: dict[str, float] = {}
@@ -136,25 +136,35 @@ async def handle(key: str, decoded: dict[str, Any], pool: PostgresPool) -> None:
         await _refuse(pool, decoded, "bad_releasable_to",
                       f"releasable_to={releasable!r}")
         return
-    # lk1 key and body, compiled at write from the pinned openddil_labels.
-    # None, None when there is no label_policy row. An unlabelled close was
-    # refused above, so the originator is non-empty here.
-    # A policy that will not compile, or a label that will not compile under
-    # one, is withheld with its reason: never dropped, and never written with
-    # NULL label columns (NULL means "no label_policy row").
-    policy_id = await _label_policy_id(pool)
-    try:
-        compiled = compile_lk1(policy_id, decoded["originator_nation"],
-                               releasable)
-    except ValueError:
-        await _refuse(pool, decoded, "label_policy_invalid",
-                      f"{ep} policy_id={str(policy_id)[:64]!r}")
-        return
-    if compiled is None and isinstance(policy_id, str) and policy_id:
-        await _refuse(pool, decoded, "label_invalid",
-                      f"{ep} policy_id={policy_id[:64]!r}")
-        return
-    label_key, label = compiled if compiled is not None else (None, None)
+    # A label carried on the record by cm-service (top-level `label`) is
+    # written as it came: key and decoded body, no lk1 compile. A refused key
+    # or an undecodable body is written too; the store decides. The label is
+    # part of body_sha256, so an episode first stored without a label and
+    # re-emitted with one is a `conflict` (counted, stored row kept), by design
+    # of the append-only table.
+    carried = label_from(decoded)
+    if carried:
+        label_key, label = carried["label_key"], carried["label"]
+    else:
+        # lk1 key and body, compiled at write from the pinned openddil_labels.
+        # None, None when there is no label_policy row. An unlabelled close was
+        # refused above, so the originator is non-empty here.
+        # A policy that will not compile, or a label that will not compile under
+        # one, is withheld with its reason: never dropped, and never written with
+        # NULL label columns (NULL means "no label_policy row").
+        policy_id = await _label_policy_id(pool)
+        try:
+            compiled = compile_lk1(policy_id, decoded["originator_nation"],
+                                   releasable)
+        except ValueError:
+            await _refuse(pool, decoded, "label_policy_invalid",
+                          f"{ep} policy_id={str(policy_id)[:64]!r}")
+            return
+        if compiled is None and isinstance(policy_id, str) and policy_id:
+            await _refuse(pool, decoded, "label_invalid",
+                          f"{ep} policy_id={policy_id[:64]!r}")
+            return
+        label_key, label = compiled if compiled is not None else (None, None)
     row: dict[str, Any] = {
         "episode_id": episode_id,
         "detected_at": detected_at,
