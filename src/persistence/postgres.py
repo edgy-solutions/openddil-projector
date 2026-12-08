@@ -113,6 +113,9 @@ class Write:
                 (telemetry_latest_state at this tier) labels the row. The
                 row is inserted only when that record carries a nation;
                 `row` must not hold the label columns itself.
+    archive_to — upsert only: a history table. The statement first copies the
+                stored row for the key into it when the incoming row's
+                declared_at is newer than the stored one (see build_sql).
     """
 
     table: str
@@ -123,6 +126,7 @@ class Write:
     revive: Revive | None = None
     sticky_label: bool = False
     labels_from_record: str | None = None
+    archive_to: str | None = None
 
 
 # What `execute` returns for a labelled append. The two refusals are the
@@ -295,6 +299,13 @@ class PostgresPool:
                 raise ValueError(
                     "Write.labels_from_record rows must not carry "
                     "label_key / label: the record labels them")
+        if write.archive_to is not None:
+            if write.mode != "upsert":
+                raise ValueError("Write.archive_to is only valid for mode 'upsert'")
+            if "declared_at" not in write.row or any(
+                    k not in write.row for k in write.key_columns):
+                raise ValueError(
+                    "Write.archive_to needs declared_at and the key columns in row")
         placeholders = [f"${i + 1}" for i in range(len(cols))]
         col_list = ", ".join(f'"{c}"' for c in cols)
         val_list = ", ".join(placeholders)
@@ -407,11 +418,33 @@ class PostgresPool:
                 f'ELSE "{t}"."label" END'
             )
             updates = f"{updates}, {sticky_sql}" if updates else sticky_sql
-        return (
+        upsert_sql = (
             f'INSERT INTO "{write.table}" ({col_list}) '
             f"VALUES ({val_list}) "
             f"ON CONFLICT ({conflict}) DO UPDATE SET {updates}"
         )
+        if write.archive_to is not None:
+            # One statement, so an outage is retried like any write. Both
+            # parts see one snapshot, so the CTE copies the OLD row. The
+            # copy is by column name: every column of `row` except
+            # updated_at, plus replaced_at. Same or older declared_at
+            # archives nothing. The history's PK (asset_id, declared_at)
+            # makes a replay a no-op (bare ON CONFLICT DO NOTHING).
+            t = write.table
+            copied = ", ".join(f'"{c}"' for c in cols if c != "updated_at")
+            src = ", ".join(f'"{t}"."{c}"' for c in cols if c != "updated_at")
+            where = " AND ".join(
+                f'"{t}"."{c}" = {placeholders[cols.index(c)]}'
+                for c in write.key_columns
+            )
+            at = placeholders[cols.index("declared_at")]
+            return (
+                f'WITH arch AS (INSERT INTO "{write.archive_to}" '
+                f'({copied}, "replaced_at") SELECT {src}, now() '
+                f'FROM "{t}" WHERE {where} AND "{t}"."declared_at" < {at} '
+                f"ON CONFLICT DO NOTHING) {upsert_sql}"
+            )
+        return upsert_sql
 
     @staticmethod
     def _bind_values(write: Write) -> list[Any]:

@@ -19,7 +19,7 @@ CONFIG_YAML = Path(__file__).parent.parent / "config" / "projector_config.yaml"
 EXPECTED = {
     "failure_episodes", "failure_episodes_withheld", "effector_launch",
     "effector_resupply", "munition_track", "asset_declaration",
-    "asset_correlation", "asset_fielding",
+    "asset_correlation", "asset_fielding", "asset_declaration_history",
 }
 
 
