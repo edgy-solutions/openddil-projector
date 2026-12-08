@@ -105,6 +105,10 @@ class Write:
                 `revive.at_column` from the row's `revive.at_from`), else
                 leave both columns as they were. Neither column may also be
                 a key in `row`: the CASE must be their only assignment.
+    sticky_label — upsert only: on conflict, keep the stored label_key and
+                label unless originator_nation changes (a nation change
+                clears both; a row that carries a body or no nation is
+                unaffected). Only built when PROJECTOR_LABEL_STICKY is on.
     labels_from_record — append only: the asset_id whose label record
                 (telemetry_latest_state at this tier) labels the row. The
                 row is inserted only when that record carries a nation;
@@ -120,6 +124,7 @@ class Write:
     row: dict[str, Any]
     jsonb_columns: set[str] = field(default_factory=set)
     revive: Revive | None = None
+    sticky_label: bool = False
     labels_from_record: str | None = None
     archive_to: str | None = None
 
@@ -129,6 +134,17 @@ class Write:
 LABELLED_APPEND_OUTCOMES = (
     "inserted", "duplicate", "no_label_record", "label_record_unlabelled")
 LABEL_COLUMNS = ("originator_nation", "releasable_to")
+# Off (default): the labelled append copies only the nation pair from the tier
+# record. On: it also copies label_key and label, for a store that has those
+# columns on the target table (stack migration, PR #8). The environment is
+# read at import; the SQL builder looks the attribute up at each call.
+PROJECTOR_LABEL_APPEND = os.getenv("PROJECTOR_LABEL_APPEND", "") == "1"
+LABEL_BODY_COLUMNS = ("label_key", "label")
+# Off by default. On: an upsert with `sticky_label` names label_key and label
+# in its SET list, so it is for a store that has those columns on the target
+# table (stack #8). Read at import; the builder looks the attribute up at
+# each call.
+PROJECTOR_LABEL_STICKY = os.getenv("PROJECTOR_LABEL_STICKY", "") == "1"
 
 
 ELEMENT_STATE_COLUMNS = (
@@ -256,6 +272,8 @@ class PostgresPool:
         """Return the parameterised SQL for a Write. Pure — unit-testable."""
         cols = list(write.row.keys())
         revive = write.revive
+        if write.sticky_label and write.mode != "upsert":
+            raise ValueError("Write.sticky_label is only valid for mode 'upsert'")
         if revive is not None:
             if write.mode != "upsert":
                 raise ValueError("Write.revive is only valid for mode 'upsert'")
@@ -276,6 +294,11 @@ class PostgresPool:
                 raise ValueError(
                     "Write.labels_from_record rows must not carry "
                     "originator_nation / releasable_to: the record labels them")
+            if PROJECTOR_LABEL_APPEND and any(
+                    c in write.row for c in LABEL_BODY_COLUMNS):
+                raise ValueError(
+                    "Write.labels_from_record rows must not carry "
+                    "label_key / label: the record labels them")
         if write.archive_to is not None:
             if write.mode != "upsert":
                 raise ValueError("Write.archive_to is only valid for mode 'upsert'")
@@ -296,13 +319,23 @@ class PostgresPool:
             # say which outcome it was: no record, unlabelled record,
             # inserted, or (record labelled, nothing inserted) a replay.
             asset_param = f"${len(cols) + 1}"
+            if PROJECTOR_LABEL_APPEND:
+                lab_cols = "originator_nation, releasable_to, label_key, label"
+                ins_cols = '"originator_nation", "releasable_to", "label_key", "label"'
+                sel_cols = ("lab.originator_nation, "
+                            "COALESCE(lab.releasable_to, '{}'::text[]), "
+                            "lab.label_key, lab.label")
+            else:
+                lab_cols = "originator_nation, releasable_to"
+                ins_cols = '"originator_nation", "releasable_to"'
+                sel_cols = ("lab.originator_nation, "
+                            "COALESCE(lab.releasable_to, '{}'::text[])")
             return (
-                "WITH lab AS (SELECT originator_nation, releasable_to "
+                f"WITH lab AS (SELECT {lab_cols} "
                 f'FROM "telemetry_latest_state" WHERE "asset_id" = {asset_param}), '
                 f'ins AS (INSERT INTO "{write.table}" ({col_list}, '
-                '"originator_nation", "releasable_to") '
-                f"SELECT {val_list}, lab.originator_nation, "
-                "COALESCE(lab.releasable_to, '{}'::text[]) FROM lab "
+                f"{ins_cols}) "
+                f"SELECT {val_list}, {sel_cols} FROM lab "
                 "WHERE COALESCE(lab.originator_nation, '') <> '' "
                 f"ON CONFLICT ({conflict}) DO NOTHING RETURNING 1) "
                 "SELECT (SELECT count(*) FROM lab) AS lab_rows, "
@@ -368,6 +401,23 @@ class PostgresPool:
                 f'ELSE "{t}"."{c}" END'
             )
             updates = f"{updates}, {revive_sql}" if updates else revive_sql
+        if (PROJECTOR_LABEL_STICKY and write.sticky_label
+                and "originator_nation" in write.row
+                and not any(c in write.row for c in LABEL_BODY_COLUMNS)):
+            # A body is cleared only when the nation changes. Postgres
+            # evaluates every SET expression against the old row, so the test
+            # sees the stored nation even though originator_nation is also
+            # assigned. On INSERT the CASE adds nothing.
+            t = write.table
+            test = (f'"{t}"."originator_nation" IS DISTINCT FROM '
+                    'EXCLUDED."originator_nation"')
+            sticky_sql = (
+                f'"label_key" = CASE WHEN {test} THEN NULL '
+                f'ELSE "{t}"."label_key" END, '
+                f'"label" = CASE WHEN {test} THEN NULL '
+                f'ELSE "{t}"."label" END'
+            )
+            updates = f"{updates}, {sticky_sql}" if updates else sticky_sql
         upsert_sql = (
             f'INSERT INTO "{write.table}" ({col_list}) '
             f"VALUES ({val_list}) "

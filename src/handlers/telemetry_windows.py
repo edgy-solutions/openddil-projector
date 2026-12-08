@@ -67,6 +67,8 @@ def handle(key: str, decoded: dict[str, Any]) -> Write | None:
         mode="upsert",
         key_columns=["asset_id"],
         row=row,
+        # Ruled 4 December: a body is cleared only when the nation changes.
+        sticky_label=True,
         jsonb_columns={
             "fluid_trends",
             "consumable_trends",
