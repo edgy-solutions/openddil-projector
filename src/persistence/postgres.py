@@ -513,6 +513,29 @@ class PostgresPool:
 
         await self._retrying("upsert_failure_episode_withheld", op)
 
+    @staticmethod
+    def build_mark_withheld_released_sql() -> str:
+        return ('UPDATE "failure_episodes_withheld" SET "released_at" = now() '
+                'WHERE "episode_id" = $1 AND "detected_at" = $2 '
+                'AND "released_at" IS NULL AND "stage" <> \'projector\' '
+                'AND EXISTS (SELECT 1 FROM "failure_episodes" f '
+                'WHERE f."episode_id" = $1 AND f."detected_at" = $2)')
+
+    async def mark_withheld_released(self, episode_id: str,
+                                     detected_at: datetime | None) -> int:
+        """Mark the withheld rows of a close that failure_episodes now holds
+        as released. Returns the rows updated. The projector's own refusals
+        (stage 'projector') are never marked."""
+        if not episode_id or detected_at is None:
+            return 0
+        sql = self.build_mark_withheld_released_sql()
+
+        async def op(conn: Any) -> int:
+            status = await conn.execute(sql, episode_id, detected_at)
+            return int(str(status).split()[-1])
+
+        return await self._retrying("mark_withheld_released", op)
+
     async def fetch_label_policy_id(self) -> str | None:
         """The active label policy id (DESIGN-2026-11-06 section 1.1), or None
         when the label_policy table does not exist yet or has no row."""

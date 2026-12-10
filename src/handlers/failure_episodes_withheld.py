@@ -17,7 +17,7 @@ from typing import Any
 
 from persistence import PostgresPool
 
-from .failure_episodes import _nonempty_str, _ns_to_dt, withhold
+from .failure_episodes import _nonempty_str, _ns_to_dt, mark_released, withhold
 
 
 async def handle(key: str, decoded: dict[str, Any], pool: PostgresPool) -> None:
@@ -27,9 +27,13 @@ async def handle(key: str, decoded: dict[str, Any], pool: PostgresPool) -> None:
     tier = decoded.get("tier")
     if not isinstance(tier, dict):
         tier = {}
+    episode_id = decoded.get("discrepancy_id")
+    detected_at = _ns_to_dt(decoded.get("detected_at_ns"))
     await withhold(
         pool, decoded, stage, reason,
         asset_id=decoded.get("asset_id"),
-        episode_id=decoded.get("discrepancy_id"),
-        detected_at=_ns_to_dt(decoded.get("detected_at_ns")),
+        episode_id=episode_id,
+        detected_at=detected_at,
         edge_id=tier.get("edge_id"), region_id=tier.get("region_id"))
+    # A close may already sit in failure_episodes (it arrived first).
+    await mark_released(pool, episode_id, detected_at)
