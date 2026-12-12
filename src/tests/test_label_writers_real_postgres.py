@@ -347,3 +347,79 @@ async def test_a_released_track_is_never_withheld_again(pool):
     await _sample(pool, T0 + timedelta(seconds=1))
     r = await _track(pool)
     assert r["label"] == BODY and r["label_key"] == KEY
+
+
+# -- every label switch off: what a viewer reads -------------------------------
+
+def _viewer_predicate(nations):
+    """The gateway's nation filter (openddil-demo gateway/pep.py,
+    policy_predicate), which is the whole read rule while labels are off."""
+    lst = ", ".join(f"'{n}'" for n in nations)
+    return (f"(originator_nation IS NOT NULL AND originator_nation IN ({lst}))"
+            f" OR (releasable_to IS NOT NULL AND releasable_to && ARRAY[{lst}]::text[])")
+
+
+async def _viewer_reads(pool, nations):
+    async with pool._pool.acquire() as conn:
+        rows = await conn.fetch(
+            'SELECT * FROM "munition_track" WHERE ' + _viewer_predicate(nations)
+            + ' ORDER BY munition_asset_id')
+    return [dict(r) for r in rows]
+
+
+async def test_switches_off_a_viewer_reads_what_it_read_before(pool, monkeypatch):
+    """Both projector switches off and no label on any launch row. The rows
+    and columns each viewer reads are the ones the parent commit (d57368b)
+    wrote for the same writes; the expected values below were taken from a
+    run of that commit against a real Postgres. The withheld key sits only on
+    rows with no nation pair, which the filter serves to nobody."""
+    import persistence.postgres as pg
+    monkeypatch.setattr(pg, "PROJECTOR_LABEL_APPEND", False)
+    monkeypatch.setattr(pg, "PROJECTOR_LABEL_STICKY", False)
+    s1 = timedelta(seconds=1)
+
+    def joined(urn, event, last, updated):
+        return {
+            "munition_asset_id": urn, "launcher_asset_id": LAUNCHER,
+            "event_urn": event, "munition_type": "2.9.225.2.1.1.0",
+            "ecef_x": 1.0, "ecef_y": 2.0, "ecef_z": 3.0, "first_seen_at": T0,
+            "last_sample_at": last, "last_heard_at": last,
+            "terminal_state": None, "detonation_result": None,
+            "terminated_at": None, "late_terminal": False,
+            "edge_id": "edge-fire", "region_id": "region-fire",
+            "originator_nation": "ATL", "releasable_to": ["BDR"],
+            "updated_at": updated, "trail_ecef": [1.0, 2.0, 3.0],
+            "label_key": None, "label": None,
+        }
+
+    async def check(expected):
+        for nations in (["ATL"], ["BDR"], ["ATL", "BDR"]):
+            assert await _viewer_reads(pool, nations) == expected, nations
+        assert await _viewer_reads(pool, ["ZZZ"]) == []
+
+    await _launch_row(pool, urn="M1", event="ev:1")
+    await _sample(pool, urn="M1")                     # after its launch row
+    for urn in ("M2", "M3", "M4", "M5"):              # before any launch row
+        await _sample(pool, urn=urn)
+    m1 = joined("M1", "ev:1", T0, T0)
+    await check([m1])
+
+    await _launch_row(pool, urn="M3", event="ev:3")   # the handler's join
+    await pool.join_munition_track_launcher(
+        munition_asset_id="M3", launcher_asset_id=LAUNCHER, event_urn="ev:3",
+        edge_id="edge-fire", region_id="region-fire", originator_nation="ATL",
+        releasable_to=["BDR"], now=T0 + s1)
+    m3 = joined("M3", "ev:3", T0, T0 + s1)
+    await check([m1, m3])
+
+    await _launch_row(pool, urn="M4", event="ev:4")   # the sweep
+    assert await pool.heal_munition_track_launchers(now=T0 + 2 * s1) == 1
+    m4 = joined("M4", "ev:4", T0, T0 + 2 * s1)
+    await check([m1, m3, m4])
+
+    await _launch_row(pool, urn="M5", event="ev:5")   # the next track write
+    await _sample(pool, T0 + 3 * s1, urn="M5")
+    await _sample(pool, T0 + 3 * s1, urn="M2")        # still no launch row
+    m5 = joined("M5", "ev:5", T0 + 3 * s1, T0 + 3 * s1)
+    await check([m1, m3, m4, m5])
+    assert (await _track(pool, "M2"))["originator_nation"] is None
