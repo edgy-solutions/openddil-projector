@@ -812,6 +812,12 @@ async def test_real_pg_label_columns_with_and_without_a_policy(pool):
     async with pool._pool.acquire() as conn:
         await conn.execute('CREATE TABLE "label_policy" ("policy_id" text NOT NULL)')
         await conn.execute("INSERT INTO \"label_policy\" VALUES ('example:policy-1')")
+        # The store creates label_registry in the same migration as
+        # label_policy; same columns as that migration.
+        await conn.execute(
+            'CREATE TABLE "label_registry" ("label_key" text NOT NULL, '
+            '"label" jsonb NOT NULL, "first_seen" timestamptz NOT NULL '
+            'DEFAULT now(), PRIMARY KEY ("label_key"))')
     assert await pool.fetch_label_policy_id() == "example:policy-1"
     pool._label_policy_loaded = False
     await handle("k", rec(2), pool)
@@ -820,6 +826,27 @@ async def test_real_pg_label_columns_with_and_without_a_policy(pool):
             'SELECT "label_key", "label" FROM "failure_episodes" WHERE "episode_id" = $1',
             "ep-t-00002")
     assert row["label_key"].startswith("lk1:") and json.loads(row["label"])["v"] == 1
+    # The episode's key is registered, with the same body, exactly once,
+    # and a replay plus a second episode under the same label add nothing.
+    await handle("k", rec(2), pool)
+    await handle("k", rec(3), pool)
+    async with pool._pool.acquire() as conn:
+        reg = await conn.fetch('SELECT "label_key", "label" FROM "label_registry"')
+    assert len(reg) == 1
+    assert reg[0]["label_key"] == row["label_key"]
+    assert json.loads(reg[0]["label"]) == json.loads(row["label"])
+
+
+async def test_real_pg_keyed_episode_is_withheld_when_the_registry_is_missing(pool):
+    async with pool._pool.acquire() as conn:
+        await conn.execute('CREATE TABLE "label_policy" ("policy_id" text NOT NULL)')
+        await conn.execute("INSERT INTO \"label_policy\" VALUES ('example:policy-1')")
+    pool._label_policy_loaded = False
+    await handle("k", rec(1), pool)
+    assert await _count(pool) == 0
+    async with pool._pool.acquire() as conn:
+        reasons = await conn.fetch('SELECT "reason" FROM "failure_episodes_withheld"')
+    assert [r["reason"] for r in reasons] == ["write_error"]
 
 
 async def test_real_pg_withheld_replay_counts_and_kept_on_refusal(pool):
