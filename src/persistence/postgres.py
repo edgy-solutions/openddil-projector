@@ -926,6 +926,9 @@ class PostgresPool:
                         (launch["region_id"] if launch else None) or region_id,
                         launch["originator_nation"] if launch else None,
                         launch["releasable_to"] if launch else None,
+                        # jsonb text exactly as this connection read it (no
+                        # codec is registered); _jsonb_or_null here would
+                        # encode it a second time.
                         launch["label"] if launch else None,
                         launch["label_key"] if launch else LAUNCH_ABSENT_KEY,
                         *(([x, y, z],) if trail else ()),
