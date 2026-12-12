@@ -350,6 +350,81 @@ async def test_other_postgres_error_raises_write_error():
         await _pool_over(Bad(0, "")).insert_failure_episode(_row())
 
 
+class _Recording(_Conn):
+    """_Conn that keeps each statement and its arguments, in order."""
+
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.seen: list[tuple] = []
+
+    async def execute(self, sql, *args):
+        status = await super().execute(sql, *args)
+        self.seen.append((sql, args))
+        return status
+
+
+_KEY = "lk1:" + "0" * 64
+_BODY = {"policy": "example:policy-1", "dims": {}}
+
+
+def test_label_registry_sql_is_do_nothing_on_the_key():
+    sql = PostgresPool.build_label_registry_insert_sql()
+    assert sql.startswith('INSERT INTO "label_registry" ("label_key", "label")')
+    assert 'ON CONFLICT ("label_key") DO NOTHING' in sql
+    assert "UPDATE" not in sql.upper()
+
+
+async def test_keyed_episode_registers_its_key_before_the_episode_row():
+    conn = _Recording(0, "INSERT 0 1")
+    row = {**_row(), "label_key": _KEY, "label": _BODY}
+    assert await _pool_over(conn).insert_failure_episode(row) == "inserted"
+    tables = [s.split('"')[1] for s, _ in conn.seen]
+    assert tables == ["label_registry", "failure_episodes"]
+    key, body = conn.seen[0][1]
+    assert key == _KEY
+    assert json.loads(body) == _BODY
+
+
+async def test_replayed_keyed_episode_still_registers_its_key():
+    conn = _Recording(0, "INSERT 0 0", "h")
+    row = {**_row(), "label_key": _KEY, "label": _BODY}
+    assert await _pool_over(conn).insert_failure_episode(row) == "duplicate"
+    assert [s.split('"')[1] for s, _ in conn.seen][0] == "label_registry"
+
+
+@pytest.mark.parametrize("extra", [
+    {},
+    {"label_key": None, "label": None},
+])
+async def test_unkeyed_episode_writes_no_registry_row(extra):
+    conn = _Recording(0, "INSERT 0 1")
+    assert await _pool_over(conn).insert_failure_episode({**_row(), **extra}) == "inserted"
+    assert [s.split('"')[1] for s, _ in conn.seen] == ["failure_episodes"]
+
+
+async def test_registry_failure_leaves_the_episode_unwritten():
+    import asyncpg
+
+    class NoRegistry(_Recording):
+        async def execute(self, sql, *args):
+            if "label_registry" in sql:
+                raise asyncpg.PostgresError("registry refused")
+            return await super().execute(sql, *args)
+
+    conn = NoRegistry(0, "INSERT 0 1")
+    row = {**_row(), "label_key": _KEY, "label": _BODY}
+    with pytest.raises(PostgresWriteError):
+        await _pool_over(conn).insert_failure_episode(row)
+    assert conn.seen == []
+
+
+async def test_transient_error_on_the_registry_statement_retries_both():
+    conn = _Recording(1, "INSERT 0 1")
+    row = {**_row(), "label_key": _KEY, "label": _BODY}
+    assert await _pool_over(conn).insert_failure_episode(row) == "inserted"
+    assert [s.split('"')[1] for s, _ in conn.seen] == ["label_registry", "failure_episodes"]
+
+
 @pytest.mark.parametrize("mutate, reason", [
     (lambda r: r.pop("detected_at_ns"), "missing_detected_at"),
     (lambda r: r.update(detected_at_ns=0), "missing_detected_at"),
