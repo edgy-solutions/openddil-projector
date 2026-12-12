@@ -35,6 +35,13 @@ FAILURE_EPISODE_WRITES = Counter(
 )
 for _outcome in ("inserted", "duplicate", "conflict", "withheld"):
     FAILURE_EPISODE_WRITES.labels(outcome=_outcome)
+WITHHELD_RELEASED = Counter(
+    "projector_withheld_released_total",
+    "failure_episodes_withheld release marks, by outcome",
+    ["outcome"],
+)
+for _outcome in ("marked", "none", "error"):
+    WITHHELD_RELEASED.labels(outcome=_outcome)
 TOPIC_LAG = Gauge(
     "projector_topic_lag",
     "Consumer-group lag (high watermark - committed position), summed over partitions",

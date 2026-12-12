@@ -25,7 +25,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from metrics import FAILURE_EPISODE_WRITES
+from metrics import FAILURE_EPISODE_WRITES, WITHHELD_RELEASED
 from persistence import PostgresPool
 from persistence.postgres import PostgresWriteError
 from vendor.openddil_labels.lk1 import compile_lk1
@@ -96,6 +96,21 @@ async def withhold(pool: PostgresPool, decoded: Any, stage: str, reason: str, *,
         "region_id": region_id if _nonempty_str(region_id) else None,
     })
     FAILURE_EPISODE_WRITES.labels(outcome="withheld").inc()
+
+
+async def mark_released(pool: PostgresPool, episode_id: Any,
+                        detected_at: datetime | None) -> None:
+    """Mark withheld rows of a released close. Never raises a write error:
+    a failed mark is logged (episode_id only) and counted."""
+    if not _nonempty_str(episode_id) or detected_at is None:
+        return
+    try:
+        rows = await pool.mark_withheld_released(episode_id, detected_at)
+    except PostgresWriteError:
+        log.warning("withheld release mark failed for episode %s", episode_id)
+        WITHHELD_RELEASED.labels(outcome="error").inc()
+        return
+    WITHHELD_RELEASED.labels(outcome="marked" if rows > 0 else "none").inc()
 
 
 async def _refuse(pool: PostgresPool, decoded: dict[str, Any], reason: str,
@@ -186,6 +201,7 @@ async def handle(key: str, decoded: dict[str, Any], pool: PostgresPool) -> None:
                        region_id=row["region_id"])
         return
     FAILURE_EPISODE_WRITES.labels(outcome=outcome).inc()
+    await mark_released(pool, episode_id, detected_at)
     if outcome == "conflict":
         _note_conflict(episode_id, getattr(outcome, "stored_sha256", ""),
                        row["body_sha256"])

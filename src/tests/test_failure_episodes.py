@@ -27,7 +27,7 @@ from handlers.base import refused_rows
 from handlers.failure_episodes import body_sha256, handle
 from handlers.failure_episodes_withheld import handle as handle_withheld
 from main import build_prune_targets
-from metrics import FAILURE_EPISODE_WRITES
+from metrics import FAILURE_EPISODE_WRITES, WITHHELD_RELEASED
 from persistence.postgres import PostgresPool, PostgresWriteError
 
 GOLDEN = Path(__file__).parent / "golden" / "failure_episode_record.json"
@@ -78,6 +78,7 @@ CREATE TABLE "public"."failure_episodes_withheld" (
   "first_seen_at" timestamptz NOT NULL DEFAULT now(),
   "last_seen_at" timestamptz NOT NULL DEFAULT now(),
   "times_seen" bigint NOT NULL DEFAULT 1,
+  "released_at" timestamptz NULL,
   PRIMARY KEY ("body_sha256", "stage", "reason")
 );
 """
@@ -107,10 +108,18 @@ class FakePool:
         self.raise_on_insert: Exception | None = None
         self.policy: str | None = None
         self.policy_reads = 0
+        self.marks: list[tuple] = []
+        self.mark_result: int | Exception = 0
 
     async def fetch_label_policy_id(self) -> str | None:
         self.policy_reads += 1
         return self.policy
+
+    async def mark_withheld_released(self, episode_id, detected_at) -> int:
+        self.marks.append((episode_id, detected_at))
+        if isinstance(self.mark_result, Exception):
+            raise self.mark_result
+        return self.mark_result
 
     async def upsert_failure_episode_withheld(self, row: dict) -> None:
         k = (row["body_sha256"], row["stage"], row["reason"])
@@ -812,3 +821,97 @@ async def test_no_policy_with_lowercase_nation_still_inserts_unkeyed():
     row = next(iter(p.rows.values()))
     assert row["label_key"] is None and row["label"] is None
     assert outcome_count("withheld") == w0
+
+
+# -- released mark -----------------------------------------------------------
+
+def released_count(outcome: str) -> float:
+    return WITHHELD_RELEASED.labels(outcome=outcome)._value.get()
+
+
+async def test_mark_called_after_inserted_duplicate_and_conflict():
+    p = FakePool()
+    changed = golden()
+    changed["resolution"] = "other"
+    for r in (golden(), golden(), changed):
+        await project(p, r)
+    want = ("ep-t-0001", datetime(2023, 11, 14, 22, 15, 0, tzinfo=timezone.utc))
+    assert p.marks == [want, want, want]
+
+
+async def test_mark_not_called_on_write_error():
+    p = FakePool()
+    p.raise_on_insert = PostgresWriteError("x")
+    await handle("k", golden(), p)
+    assert p.marks == []
+
+
+async def test_mark_outcomes_counted():
+    m0, n0 = released_count("marked"), released_count("none")
+    p = FakePool()
+    p.mark_result = 1
+    await project(p, golden())
+    p.mark_result = 0
+    await project(p, golden())
+    assert released_count("marked") == m0 + 1 and released_count("none") == n0 + 1
+
+
+async def test_mark_error_is_logged_counted_and_record_completes(caplog):
+    p = FakePool()
+    p.mark_result = PostgresWriteError("secret detail")
+    e0 = released_count("error")
+    with caplog.at_level(logging.WARNING, logger="projector.handlers.failure_episodes"):
+        await project(p, golden())
+    assert len(p.rows) == 1
+    assert released_count("error") == e0 + 1
+    msgs = [x.getMessage() for x in caplog.records if "release mark" in x.getMessage()]
+    assert len(msgs) == 1 and "ep-t-0001" in msgs[0] and "secret" not in msgs[0]
+    p.mark_result = PostgresWriteError("again")
+    await handle_withheld("k", withheld_golden(), p)
+    assert len(p.withheld) == 1
+
+
+async def test_withheld_handler_marks_only_with_id_and_time():
+    p = FakePool()
+    await handle_withheld("k", withheld_golden(), p)
+    assert p.marks == [("ep-t-0001", datetime(2023, 11, 14, 22, 15, 0, tzinfo=timezone.utc))]
+    for drop in ("discrepancy_id", "detected_at_ns"):
+        q, g = FakePool(), withheld_golden()
+        g.pop(drop, None)
+        await handle_withheld("k", g, q)
+        assert len(q.withheld) == 1 and q.marks == []
+
+
+def test_mark_sql_has_stage_filter_null_guard_and_exists():
+    sql = PostgresPool.build_mark_withheld_released_sql()
+    assert '"stage" <> \'projector\'' in sql
+    assert '"released_at" IS NULL' in sql
+    assert 'EXISTS (SELECT 1 FROM "failure_episodes" f' in sql
+
+
+async def test_real_pool_mark_skips_empty_id_and_none_time_and_returns_count():
+    conn = _Conn(0, "UPDATE 2")
+    p = _pool_over(conn)
+    assert await p.mark_withheld_released("", datetime.now(timezone.utc)) == 0
+    assert await p.mark_withheld_released("e", None) == 0
+    assert conn.calls == 0
+    assert await p.mark_withheld_released("e", datetime.now(timezone.utc)) == 2
+    assert conn.calls == 1
+
+
+async def test_real_pg_withheld_marked_released_once_close_exists(pool):
+    await handle_withheld("k", withheld_golden(), pool)
+    await handle("k", golden(), pool)
+    await handle("k", golden(), pool)
+    async with pool._pool.acquire() as conn:
+        n = await conn.fetchval(
+            'SELECT count(*) FROM "failure_episodes_withheld" WHERE "released_at" IS NULL')
+    assert n == 0
+    r = golden()
+    r["originator_nation"] = ""
+    r["episode_id"] = "ep-t-9999"
+    await handle("k", r, pool)
+    async with pool._pool.acquire() as conn:
+        n = await conn.fetchval(
+            'SELECT count(*) FROM "failure_episodes_withheld" WHERE "released_at" IS NULL')
+    assert n == 1
