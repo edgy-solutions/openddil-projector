@@ -348,9 +348,32 @@ def test_restamp_sql_is_label_only_and_skips_matching_rows():
     sql = PostgresPool.build_element_restamp_sql()
     assert sql == (
         'UPDATE "asset_element_state" SET "originator_nation" = $2, '
-        '"releasable_to" = $3 WHERE "asset_id" = $1 AND '
-        '("originator_nation", "releasable_to") IS DISTINCT FROM ($2, $3)')
+        '"releasable_to" = $3, "label" = $4::jsonb, "label_key" = $5 '
+        'WHERE "asset_id" = $1 AND '
+        '("originator_nation", "releasable_to", "label", "label_key") '
+        'IS DISTINCT FROM ($2, $3, $4::jsonb, $5)')
     assert "updated_at" not in sql
+
+
+async def test_element_rows_carry_the_asset_label_body():
+    pool = FakePool()
+    pool.default_labels = {"originator_nation": "ATL", "releasable_to": ["BDR"],
+                           "label": {"k": 1}, "label_key": "lk1:x"}
+    await h.handle("A1", snapshot(), pool)
+    rows = pool.element_rows
+    assert rows and all(r["label"] == {"k": 1} and r["label_key"] == "lk1:x"
+                        for r in rows)
+    asset_write = pool.calls[0][0]
+    assert asset_write.row["label_key"] == "lk1:x"
+
+
+async def test_element_rows_of_a_bodyless_asset_write_null_label_and_key():
+    pool = FakePool()
+    pool.default_labels = {"originator_nation": "ATL", "releasable_to": [],
+                           "label": None, "label_key": None}
+    await h.handle("A1", snapshot(), pool)
+    assert all(r["label"] is None and r["label_key"] is None
+               for r in pool.element_rows)
 
 
 # -- undeclared layer --------------------------------------------------------------

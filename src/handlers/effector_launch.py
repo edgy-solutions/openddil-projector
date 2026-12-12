@@ -141,6 +141,8 @@ async def _handle_fire(decoded: dict[str, Any], pool: PostgresPool) -> None:
             region_id=row.get("region_id"),
             originator_nation=row.get("originator_nation"),
             releasable_to=row.get("releasable_to"),
+            label=row.get("label"),
+            label_key=row.get("label_key"),
             now=now_utc(),
         )
         if joined:

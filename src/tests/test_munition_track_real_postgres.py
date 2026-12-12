@@ -58,7 +58,7 @@ async def pool():
             'terminated_at timestamptz NULL, late_terminal boolean NOT NULL DEFAULT false, '
             'edge_id text NULL, region_id text NULL, originator_nation text NULL, '
             'releasable_to text[] NULL, updated_at timestamptz NOT NULL DEFAULT now(), '
-            'trail_ecef double precision[] NULL)'
+            'trail_ecef double precision[] NULL, label_key text NULL, label jsonb NULL)'
         )
         await conn.execute(
             'CREATE TABLE "effector_launch" ('
@@ -66,7 +66,8 @@ async def pool():
             'munition_asset_id text NULL, munition_type text NOT NULL, '
             'quantity int NOT NULL, launched_at timestamptz NOT NULL, '
             'edge_id text NULL, region_id text NULL, originator_nation text NULL, '
-            'releasable_to text[] NULL, updated_at timestamptz NOT NULL DEFAULT now())'
+            'releasable_to text[] NULL, updated_at timestamptz NOT NULL DEFAULT now(), '
+            'label_key text NULL, label jsonb NULL)'
         )
     try:
         yield p

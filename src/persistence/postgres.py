@@ -143,12 +143,39 @@ LABEL_BODY_COLUMNS = ("label_key", "label")
 PROJECTOR_LABEL_STICKY = os.getenv("PROJECTOR_LABEL_STICKY", "") == "1"
 
 
+# The copy rule for a label body, from a source row S to a target row (one
+# definition; every writer below builds its SQL from it). The body is always
+# S.label. The key is S.label_key when S carries a body or when S was refused
+# ('refused:...'); otherwise NULL, so the store keys the target from the
+# nation columns copied beside it, as it keyed S.
+LAUNCH_ABSENT_KEY = "refused:launch_absent"
+
+
+def label_copy_key_sql(src_label: str, src_key: str) -> str:
+    """SQL for the target's label_key under the copy rule. The target takes
+    `src_label` unchanged as its label."""
+    return (f"CASE WHEN {src_label} IS NOT NULL OR {src_key} LIKE 'refused:%' "
+            f"THEN {src_key} END")
+
+
+def track_release_gate_sql(target_key: str) -> str:
+    """True for a track row that may take a launch row's label: not yet keyed,
+    or withheld only because its launch row was absent. A track refused for
+    any other reason is never released."""
+    return f"({target_key} IS NULL OR {target_key} = '{LAUNCH_ABSENT_KEY}')"
+
+
+def _jsonb_or_null(value: Any) -> str | None:
+    """A jsonb bind: SQL NULL stays NULL (json.dumps(None) would be jsonb null)."""
+    return None if value is None else json.dumps(value)
+
+
 ELEMENT_STATE_COLUMNS = (
     "asset_id", "element_path", "parent_path", "depth", "layer_name",
     "health", "health_band", "temp_c", "load_pct", "tx_active", "rx_active",
     "moved_by", "value_changes", "subtree_changes", "subtree_changes_window",
     "observed_at", "updated_at", "originator_nation", "releasable_to",
-    "provenance",
+    "provenance", "label_key", "label",
 )
 
 # table -> owner table. Rows are deleted only when the owner has no row for
@@ -870,20 +897,26 @@ class PostgresPool:
                         break
                     launch = await conn.fetchrow(
                         'SELECT "launcher_asset_id", "event_urn", "edge_id", '
-                        '"region_id", "originator_nation", "releasable_to" '
+                        '"region_id", "originator_nation", "releasable_to", '
+                        '"label", "label_key" '
                         'FROM "effector_launch" WHERE "munition_asset_id" = $1 '
                         'ORDER BY "launched_at" DESC LIMIT 1',
                         munition_asset_id,
                     )
+                    # No launch row yet: the track is withheld (refused, no
+                    # default label) until the Fire arrives and releases it.
                     inserted = await conn.execute(
                         'INSERT INTO "munition_track" ("munition_asset_id", '
                         '"launcher_asset_id", "event_urn", "munition_type", '
                         '"ecef_x", "ecef_y", "ecef_z", "first_seen_at", '
                         '"last_sample_at", "last_heard_at", "edge_id", '
                         '"region_id", "originator_nation", "releasable_to", '
-                        '"updated_at"' + (', "trail_ecef"' if trail else '') + ') '
+                        '"updated_at", "label", "label_key"'
+                        + (', "trail_ecef"' if trail else '') + ') '
                         'VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8, $9, $10, '
-                        '$11, $12, $13, $9' + (', $14' if trail else '') + ') '
+                        '$11, $12, $13, $9, $14::jsonb, '
+                        + label_copy_key_sql('$14::jsonb', '$15::text')
+                        + (', $16' if trail else '') + ') '
                         'ON CONFLICT ("munition_asset_id") DO NOTHING',
                         munition_asset_id,
                         launch["launcher_asset_id"] if launch else None,
@@ -893,6 +926,11 @@ class PostgresPool:
                         (launch["region_id"] if launch else None) or region_id,
                         launch["originator_nation"] if launch else None,
                         launch["releasable_to"] if launch else None,
+                        # jsonb text exactly as this connection read it (no
+                        # codec is registered); _jsonb_or_null here would
+                        # encode it a second time.
+                        launch["label"] if launch else None,
+                        launch["label_key"] if launch else LAUNCH_ABSENT_KEY,
                         *(([x, y, z],) if trail else ()),
                     )
                     if inserted.endswith(" 1"):
@@ -940,6 +978,8 @@ class PostgresPool:
         originator_nation: str | None,
         releasable_to: list[str] | None,
         now: Any,
+        label: dict[str, Any] | None = None,
+        label_key: str | None = None,
     ) -> int:
         """Fire arrived after its track: give the track its launcher, event
         and the launcher's labels. Only rows still without a launcher are
@@ -957,10 +997,12 @@ class PostgresPool:
                 '"event_urn" = $3, "edge_id" = COALESCE($4, "edge_id"), '
                 '"region_id" = COALESCE($5, "region_id"), '
                 '"originator_nation" = $6, "releasable_to" = $7, '
-                '"updated_at" = $8 '
-                'WHERE "munition_asset_id" = $1 AND "launcher_asset_id" IS NULL',
+                '"updated_at" = $8, '
+                + self._track_label_set_sql('"munition_track"', '$9::jsonb', '$10::text')
+                + ' WHERE "munition_asset_id" = $1 AND "launcher_asset_id" IS NULL',
                 munition_asset_id, launcher_asset_id, event_urn, edge_id,
                 region_id, originator_nation, releasable_to, now,
+                _jsonb_or_null(label), label_key,
             )
         try:
             return int(result.split()[-1])
@@ -1024,6 +1066,20 @@ class PostgresPool:
                 return "late" if late else "terminated"
 
     @staticmethod
+    def _track_label_set_sql(target: str, src_label: str, src_key: str) -> str:
+        """SET fragment giving a track the launch row's label by the copy
+        rule, only if the track is still releasable (no key yet, or withheld
+        for want of its launch row). Any other track keeps its label as is."""
+        gate = track_release_gate_sql(f'{target}."label_key"')
+        return (
+            f'"label" = CASE WHEN {gate} THEN {src_label} '
+            f'ELSE {target}."label" END, '
+            f'"label_key" = CASE WHEN {gate} THEN '
+            f'{label_copy_key_sql(src_label, src_key)} '
+            f'ELSE {target}."label_key" END'
+        )
+
+    @staticmethod
     def build_munition_track_launcher_heal_sql(scoped: bool) -> str:
         """UPDATE, never DELETE: give launcher-less tracks the labels of the
         newest effector_launch row for the same munition, exactly as
@@ -1032,6 +1088,7 @@ class PostgresPool:
         are included (a label is not a state transition). Scoped: $1 = one
         munition, $2 = now. Unscoped: $1 = now."""
         now = "$2" if scoped else "$1"
+        label_set = PostgresPool._track_label_set_sql('t', 'l."label"', 'l."label_key"')
         only = ' AND "munition_asset_id" = $1' if scoped else ""
         only_t = ' AND t."munition_asset_id" = $1' if scoped else ""
         return (
@@ -1042,10 +1099,12 @@ class PostgresPool:
             '"region_id" = COALESCE(l."region_id", t."region_id"), '
             '"originator_nation" = l."originator_nation", '
             '"releasable_to" = l."releasable_to", '
+            f'{label_set}, '
             f'"updated_at" = {now} '
             'FROM (SELECT DISTINCT ON ("munition_asset_id") '
             '"munition_asset_id", "launcher_asset_id", "event_urn", '
-            '"edge_id", "region_id", "originator_nation", "releasable_to" '
+            '"edge_id", "region_id", "originator_nation", "releasable_to", '
+            '"label", "label_key" '
             'FROM "effector_launch" WHERE "munition_asset_id" IS NOT NULL'
             f'{only} '
             'ORDER BY "munition_asset_id", "launched_at" DESC) l '
@@ -1137,7 +1196,7 @@ class PostgresPool:
         Row tuples follow ELEMENT_STATE_COLUMNS."""
         cols = ", ".join(f'"{c}"' for c in ELEMENT_STATE_COLUMNS)
         ph = ", ".join(
-            f"${i + 1}::jsonb" if c == "provenance" else f"${i + 1}"
+            f"${i + 1}::jsonb" if c in ("provenance", "label") else f"${i + 1}"
             for i, c in enumerate(ELEMENT_STATE_COLUMNS))
         sets = ", ".join(
             f'"{c}" = EXCLUDED."{c}"' for c in ELEMENT_STATE_COLUMNS
@@ -1161,20 +1220,31 @@ class PostgresPool:
             raise RuntimeError("PostgresPool.fetch_asset_labels before connect()")
         async with self._pool.acquire() as conn:
             rec = await conn.fetchrow(
-                'SELECT originator_nation, releasable_to FROM "telemetry_latest_state" '
-                'WHERE "asset_id" = $1', asset_id)
+                'SELECT originator_nation, releasable_to, "label", '
+                + label_copy_key_sql('"label"', '"label_key"') + ' AS label_key '
+                'FROM "telemetry_latest_state" WHERE "asset_id" = $1', asset_id)
         if rec is None:
             return None
         from handlers.base import releasability_from  # handlers import this module
-        return releasability_from(dict(rec))
+        rec = dict(rec)
+        labels = releasability_from(
+            {"originator_nation": rec["originator_nation"],
+             "releasable_to": rec["releasable_to"]})
+        if labels:
+            body = rec["label"]
+            labels["label"] = json.loads(body) if isinstance(body, str) else body
+            labels["label_key"] = rec["label_key"]
+        return labels
 
     @staticmethod
     def build_element_restamp_sql() -> str:
         """Relabel one asset's element rows; labels are not diff fields, so
         updated_at and every other column stay as written. Pure."""
         return ('UPDATE "asset_element_state" SET "originator_nation" = $2, '
-                '"releasable_to" = $3 WHERE "asset_id" = $1 AND '
-                '("originator_nation", "releasable_to") IS DISTINCT FROM ($2, $3)')
+                '"releasable_to" = $3, "label" = $4::jsonb, "label_key" = $5 '
+                'WHERE "asset_id" = $1 AND '
+                '("originator_nation", "releasable_to", "label", "label_key") '
+                'IS DISTINCT FROM ($2, $3, $4::jsonb, $5)')
 
     async def write_element_state(self, asset_write: Write | None,
                                   rows: list[dict[str, Any]], *,
@@ -1185,7 +1255,8 @@ class PostgresPool:
         if self._pool is None:
             raise RuntimeError("PostgresPool.write_element_state before connect()")
         sql = self.build_element_state_upsert_sql()
-        batch = [tuple(json.dumps(r.get(c)) if c == "provenance" else r.get(c)
+        batch = [tuple(json.dumps(r.get(c)) if c == "provenance"
+                       else _jsonb_or_null(r.get(c)) if c == "label" else r.get(c)
                        for c in ELEMENT_STATE_COLUMNS) for r in rows]
         restamp_asset_id = None
         if restamp_labels is not None:
@@ -1198,7 +1269,9 @@ class PostgresPool:
                             self.build_element_restamp_sql(),
                             restamp_asset_id,
                             restamp_labels["originator_nation"],
-                            restamp_labels["releasable_to"])
+                            restamp_labels["releasable_to"],
+                            _jsonb_or_null(restamp_labels.get("label")),
+                            restamp_labels.get("label_key"))
                     if asset_write is not None:
                         await conn.execute(self.build_sql(asset_write),
                                            *self._bind_values(asset_write))
