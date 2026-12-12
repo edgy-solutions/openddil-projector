@@ -80,6 +80,7 @@ class _TrackPool:
                                            launcher_asset_id, event_urn,
                                            edge_id, region_id,
                                            originator_nation, releasable_to,
+                                           label=None, label_key=None,
                                            now):
         t = self.tracks.get(munition_asset_id)
         if t is None or t["launcher_asset_id"] is not None:
@@ -477,3 +478,12 @@ def test_heal_sql_shape():
         assert ('"munition_asset_id" = $1' in sql) is scoped
     assert "$2" in PostgresPool.build_munition_track_launcher_heal_sql(True)
     assert "$2" not in PostgresPool.build_munition_track_launcher_heal_sql(False)
+
+
+@pytest.mark.parametrize("scoped", [True, False])
+def test_heal_sql_copies_the_label_only_into_a_releasable_track(scoped):
+    sql = PostgresPool.build_munition_track_launcher_heal_sql(scoped)
+    gate = ("(t.\"label_key\" IS NULL OR t.\"label_key\" = "
+            "'refused:launch_absent')")
+    assert sql.count(gate) == 2
+    assert 'l."label" IS NOT NULL OR l."label_key" LIKE \'refused:%\'' in sql

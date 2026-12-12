@@ -420,6 +420,7 @@ async def handle(key: str, decoded: dict[str, Any], pool: Any) -> None:
         {"asset_id": asset_id, **r, "updated_at": stamp,
          "originator_nation": labels.get("originator_nation"),
          "releasable_to": labels.get("releasable_to"),
+         "label": labels.get("label"), "label_key": labels.get("label_key"),
          "provenance": dict(prov)}
         for r in rows.values()
     ]
