@@ -95,6 +95,25 @@ def test_jsonb_columns_are_json_dumped():
     assert values == ["A1", json.dumps([{"k": "v"}]), "text"]
 
 
+def test_label_dict_is_json_dumped_without_naming_it():
+    # releasability_from splats label into rows whose handlers do not list it
+    # in jsonb_columns; the binder encodes a dict label anyway.
+    body = {"policy": "urn:oid:1.3.6.1.4.1.32473.2", "v": 2, "dims": {}}
+    write = Write(
+        table="t", mode="upsert", key_columns=["id"],
+        row={"id": "A1", "label_key": "lk2:" + "0" * 64, "label": body},
+    )
+    assert PostgresPool._bind_values(write) == ["A1", "lk2:" + "0" * 64, json.dumps(body)]
+
+
+def test_label_none_and_other_columns_pass_through():
+    write = Write(
+        table="t", mode="upsert", key_columns=["id"],
+        row={"id": "A1", "label": None, "other": {"k": "v"}},
+    )
+    assert PostgresPool._bind_values(write) == ["A1", None, {"k": "v"}]
+
+
 def test_jsonb_none_passes_through_as_none():
     write = Write(
         table="t", mode="upsert", key_columns=["id"],
