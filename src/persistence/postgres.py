@@ -469,6 +469,13 @@ class PostgresPool:
                 'WHERE "episode_id" = $1 AND "detected_at" = $2')
 
     @staticmethod
+    def build_label_registry_insert_sql() -> str:
+        """Register a label key. $1 = label_key, $2 = the label body as JSON.
+        First write wins, as in the store's own label_key_stamp() trigger."""
+        return ('INSERT INTO "label_registry" ("label_key", "label") '
+                'VALUES ($1, $2) ON CONFLICT ("label_key") DO NOTHING')
+
+    @staticmethod
     def build_failure_episode_withheld_sql(columns: list[str]) -> str:
         """INSERT .. ON CONFLICT DO UPDATE times_seen for the withheld table."""
         col_list = ", ".join(f'"{c}"' for c in columns)
@@ -530,11 +537,24 @@ class PostgresPool:
     async def insert_failure_episode(self, row: dict[str, Any]) -> str:
         """First write wins. Returns "inserted", "duplicate" (a row with this
         key and the same body_sha256 exists) or "conflict" (same key, other
-        body; the stored row is untouched)."""
+        body; the stored row is untouched).
+
+        failure_episodes has no label_key_stamp() trigger: the key and body
+        are compiled here, so the key is registered here too. The registry
+        statement runs first, on the same connection, on every call that
+        carries a key. A key may then be registered with no episode stored
+        (harmless), but an episode is never stored with an unregistered key,
+        and a replayed record registers a key that an earlier write missed.
+        If the registry statement fails, the episode is not written."""
         sql = self.build_failure_episode_insert_sql(list(row.keys()))
         values = self._bind_row(row)
+        label_key, label = row.get("label_key"), row.get("label")
+        register = label_key is not None and label is not None
 
         async def op(conn: Any) -> str:
+            if register:
+                await conn.execute(self.build_label_registry_insert_sql(),
+                                   label_key, json.dumps(label))
             status = await conn.execute(sql, *values)
             if str(status).split()[-1] != "0":
                 return "inserted"
