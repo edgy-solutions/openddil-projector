@@ -1089,7 +1089,7 @@ class PostgresPool:
         munition, $2 = now. Unscoped: $1 = now."""
         now = "$2" if scoped else "$1"
         label_set = PostgresPool._track_label_set_sql('t', 'l."label"', 'l."label_key"')
-        only =' AND "munition_asset_id" = $1' if scoped else ""
+        only = ' AND "munition_asset_id" = $1' if scoped else ""
         only_t = ' AND t."munition_asset_id" = $1' if scoped else ""
         return (
             'UPDATE "munition_track" t SET '
