@@ -15,6 +15,13 @@ from handlers import get_handler
 from metrics import BAND_ROWS_REFUSED, INVENTORY_ROWS_HELD, UPSERTS
 
 
+@pytest.fixture(autouse=True)
+def _switch_on(monkeypatch):
+    monkeypatch.setattr(
+        "handlers.asset_element_inventory.PROJECTOR_INVENTORY_LABEL_FROM_RECORD",
+        True)
+
+
 class _Msg:
     def __init__(self, value):
         self._value = value
@@ -89,3 +96,43 @@ def test_a_written_inventory_row_is_an_upsert_and_not_held():
     assert _value(UPSERTS, table="inventory_items") == upserts_before + 1
     for r, v in held_before.items():
         assert _value(INVENTORY_ROWS_HELD, reason=r) == v
+
+
+def test_switch_off_an_unlabelled_envelope_is_written_as_today(monkeypatch):
+    """Off, the default: no record is consulted, nothing is held, and an
+    envelope with no nation is written with no label columns, as before."""
+    monkeypatch.setattr(
+        "handlers.asset_element_inventory.PROJECTOR_INVENTORY_LABEL_FROM_RECORD",
+        False)
+    pool = _Pool(1)
+    upserts_before = _value(UPSERTS, table="inventory_items")
+    held_before = {r: _value(INVENTORY_ROWS_HELD, reason=r)
+                   for r in ("no_label_record", "label_record_unlabelled")}
+
+    asyncio.run(_worker(pool)._persist(_Msg(_envelope())))
+
+    write = pool.writes[0]
+    assert write.labels_from_record is None
+    assert "originator_nation" not in write.row
+    assert "releasable_to" not in write.row
+    assert _value(UPSERTS, table="inventory_items") == upserts_before + 1
+    for r, v in held_before.items():
+        assert _value(INVENTORY_ROWS_HELD, reason=r) == v
+
+
+def test_the_switch_is_off_unless_the_variable_is_1(monkeypatch):
+    import importlib
+    import handlers.asset_element_inventory as mod
+    try:
+        for value, want in ((None, False), ("", False), ("0", False),
+                            ("true", False), ("1", True)):
+            if value is None:
+                monkeypatch.delenv("PROJECTOR_INVENTORY_LABEL_FROM_RECORD",
+                                   raising=False)
+            else:
+                monkeypatch.setenv("PROJECTOR_INVENTORY_LABEL_FROM_RECORD", value)
+            assert importlib.reload(
+                mod).PROJECTOR_INVENTORY_LABEL_FROM_RECORD is want
+    finally:
+        monkeypatch.undo()
+        importlib.reload(mod)

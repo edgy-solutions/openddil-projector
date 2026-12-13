@@ -26,6 +26,13 @@ from persistence.postgres import PostgresPool
 DSN = os.environ.get("PROJECTOR_TEST_PG_DSN")
 
 
+@pytest.fixture(autouse=True)
+def _switch_on(monkeypatch):
+    monkeypatch.setattr(
+        "handlers.asset_element_inventory.PROJECTOR_INVENTORY_LABEL_FROM_RECORD",
+        True)
+
+
 def _require_dsn() -> str:
     if DSN:
         return DSN

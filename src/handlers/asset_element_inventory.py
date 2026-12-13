@@ -34,11 +34,19 @@ fallback-rate warning rate-limited via the shared throttle.
 """
 from __future__ import annotations
 
+import os
 from typing import Any
 
 from persistence import Write
 
-from .base import now_utc, resolve_origin_or_derive
+from .base import _label_source, now_utc, releasability_from, resolve_origin_or_derive
+
+# Off (the default): the row carries the envelope's own nation fields, and is
+# written unlabelled when the envelope has none. "1": the row is labelled from
+# this tier's record of the asset, and held back and counted when that record
+# cannot label it.
+PROJECTOR_INVENTORY_LABEL_FROM_RECORD = (
+    os.getenv("PROJECTOR_INVENTORY_LABEL_FROM_RECORD", "") == "1")
 
 TABLE = "inventory_items"
 HANDLER_LABEL = "asset_element_inventory"
@@ -72,9 +80,6 @@ def handle(key: str, decoded: dict[str, Any]) -> Write | None:
     available = _coerce_int(decoded.get("available_count"))
     allocated = _coerce_int(decoded.get("allocated_count"))
 
-    # The row is labelled from this tier's record of the asset; the envelope's
-    # own nation fields are ignored. With no labelled record the row is held
-    # back and counted (main.py).
     row = {
         "id": _row_id(asset_id, layer_name),
         "name": layer_name,
@@ -84,10 +89,25 @@ def handle(key: str, decoded: dict[str, Any]) -> Write | None:
         "allocated_count": allocated,
         "updated_at": now_utc(),
     }
+    if PROJECTOR_INVENTORY_LABEL_FROM_RECORD:
+        # Labelled from this tier's record of the asset; the envelope's own
+        # nation fields are ignored. With no labelled record the row is held
+        # back and counted (main.py).
+        return Write(
+            table=TABLE,
+            mode="upsert",
+            key_columns=["id"],
+            row=row,
+            labels_from_record=asset_id,
+        )
+    # ADR-0029 §3. logistics-sim stamps `originator_nation` /
+    # `releasable_to` at the TOP LEVEL of the envelope (both absent when
+    # unlabelled); a nested `provenance` block is tolerated too. The
+    # projector only carries them.
+    row.update(releasability_from(_label_source(decoded)))
     return Write(
         table=TABLE,
         mode="upsert",
         key_columns=["id"],
         row=row,
-        labels_from_record=asset_id,
     )
