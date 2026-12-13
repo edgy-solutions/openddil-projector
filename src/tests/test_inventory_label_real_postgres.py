@@ -1,0 +1,153 @@
+"""Record-labelled inventory rows against a REAL Postgres.
+
+The labelled upsert is one statement (a CTE reading telemetry_latest_state,
+upserting into inventory_items only when the record carries a nation). The
+string tests in test_persistence.py pin its text; only a server shows that
+the parameters bind and that the outcomes come back as counted. This drives
+the real `PostgresPool.execute`.
+
+Tables are created in a throwaway schema (the pool's SQL names them bare, so
+the DSN carries `search_path`).
+
+DSN: PROJECTOR_TEST_PG_DSN. Unset locally -> skipped. Unset under CI -> FAILED.
+"""
+from __future__ import annotations
+
+import json
+import os
+import uuid
+
+import asyncpg
+import pytest
+
+from handlers import get_handler
+from persistence.postgres import PostgresPool
+
+DSN = os.environ.get("PROJECTOR_TEST_PG_DSN")
+
+
+def _require_dsn() -> str:
+    if DSN:
+        return DSN
+    if os.environ.get("CI"):
+        pytest.fail("PROJECTOR_TEST_PG_DSN is unset under CI; the inventory labels would go unchecked")
+    pytest.skip("PROJECTOR_TEST_PG_DSN unset; real-Postgres inventory label test not run")
+
+
+@pytest.fixture
+async def pool():
+    dsn = _require_dsn()
+    schema = f"inv_test_{uuid.uuid4().hex[:12]}"
+    admin = await asyncpg.connect(dsn)
+    await admin.execute(f'CREATE SCHEMA "{schema}"')
+    sep = "&" if "?" in dsn else "?"
+    p = PostgresPool(f"{dsn}{sep}search_path={schema}")
+    await p.connect()
+    async with p._pool.acquire() as conn:
+        await conn.execute(
+            'CREATE TABLE "telemetry_latest_state" ('
+            'asset_id text PRIMARY KEY, originator_nation text NULL, '
+            'releasable_to text[] NULL, label_key text NULL, label jsonb NULL)'
+        )
+        await conn.execute(
+            'CREATE TABLE "inventory_items" ('
+            'id text PRIMARY KEY, name text NOT NULL, asset_id text NOT NULL, '
+            'layer_name text NOT NULL, available_count integer NOT NULL, '
+            'allocated_count integer NOT NULL, updated_at timestamptz NOT NULL, '
+            'originator_nation text NULL, releasable_to text[] NULL, '
+            'label_key text NULL, label jsonb NULL)'
+        )
+    try:
+        yield p
+    finally:
+        await p.close()
+        await admin.execute(f'DROP SCHEMA "{schema}" CASCADE')
+        await admin.close()
+
+
+def _write(available=5, asset="asset-a", **extra):
+    return get_handler("asset_element_inventory")(asset, {
+        "asset_id": asset, "layer_name": "L1", "available_count": available,
+        "allocated_count": 1, "total_count": available + 1,
+        "originator_nation": "BDR", "releasable_to": ["ZZZ"], **extra})
+
+
+async def _record(pool, asset, nation, releasable, label_key=None, label=None):
+    async with pool._pool.acquire() as conn:
+        await conn.execute(
+            'INSERT INTO "telemetry_latest_state" VALUES ($1, $2, $3, $4, $5::jsonb)',
+            asset, nation, releasable, label_key,
+            None if label is None else json.dumps(label))
+
+
+async def _set_record(pool, asset, nation, releasable):
+    async with pool._pool.acquire() as conn:
+        await conn.execute(
+            'UPDATE "telemetry_latest_state" SET originator_nation = $2, '
+            'releasable_to = $3 WHERE asset_id = $1', asset, nation, releasable)
+
+
+async def _rows(pool):
+    async with pool._pool.acquire() as conn:
+        return [dict(r) for r in await conn.fetch(
+            'SELECT id, available_count, originator_nation, releasable_to, '
+            'label_key, label, updated_at FROM "inventory_items"')]
+
+
+async def test_no_record_is_held_and_writes_nothing(pool):
+    assert await pool.execute(_write()) == "no_label_record"
+    assert await _rows(pool) == []
+
+
+async def test_unlabelled_record_is_held_and_writes_nothing(pool):
+    await _record(pool, "asset-a", None, None)
+    assert await pool.execute(_write()) == "label_record_unlabelled"
+    await _record(pool, "asset-b", "", ["BDR"])
+    assert await pool.execute(_write(asset="asset-b")) == "label_record_unlabelled"
+    assert await _rows(pool) == []
+
+
+async def test_labelled_record_labels_the_row_and_a_second_envelope_updates_it(pool):
+    await _record(pool, "asset-a", "ATL", ["BDR", "CND"])
+    assert await pool.execute(_write(5)) == "inserted"
+    rows = await _rows(pool)
+    assert len(rows) == 1
+    # The record's labels, not the envelope's.
+    assert rows[0]["originator_nation"] == "ATL"
+    assert rows[0]["releasable_to"] == ["BDR", "CND"]
+    assert await pool.execute(_write(7)) == "inserted"
+    rows = await _rows(pool)
+    assert len(rows) == 1
+    assert rows[0]["available_count"] == 7
+
+
+async def test_a_changed_record_labels_the_next_write(pool):
+    await _record(pool, "asset-a", "ATL", ["BDR"])
+    await pool.execute(_write(5))
+    await _set_record(pool, "asset-a", "CND", None)
+    assert await pool.execute(_write(6)) == "inserted"
+    rows = await _rows(pool)
+    assert len(rows) == 1
+    assert rows[0]["originator_nation"] == "CND"
+    assert rows[0]["releasable_to"] == []
+    assert rows[0]["available_count"] == 6
+
+
+async def test_a_held_write_leaves_the_stored_row_as_it_was(pool):
+    await _record(pool, "asset-a", "ATL", ["BDR"])
+    await pool.execute(_write(5))
+    before = await _rows(pool)
+    await _set_record(pool, "asset-a", None, None)
+    assert await pool.execute(_write(9)) == "label_record_unlabelled"
+    assert await _rows(pool) == before
+
+
+async def test_switch_on_the_row_takes_the_records_label_and_key(pool, monkeypatch):
+    monkeypatch.setattr("persistence.postgres.PROJECTOR_LABEL_APPEND", True)
+    body = {"originator_nation": "ATL", "marking": "x"}
+    await _record(pool, "asset-a", "ATL", ["BDR"], "k-1", body)
+    assert await pool.execute(_write(label_key="envelope-key")) == "inserted"
+    rows = await _rows(pool)
+    assert len(rows) == 1
+    assert rows[0]["label_key"] == "k-1"
+    assert json.loads(rows[0]["label"]) == body

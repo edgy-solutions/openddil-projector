@@ -798,37 +798,37 @@ def test_telemetry_windows_provenance_without_nation_omits_labels():
     assert "releasable_to" not in write.row
 
 
-# -- releasability labels on element inventory rows ----------------------------
-# inventory_items is a labelled table at the row filter, so the labels the
-# producer sends must reach the row.
+# -- labels on element inventory rows ------------------------------------------
+# The row is labelled from this tier's record of the asset, not the envelope.
 
 def _inventory(**extra):
     decoded = {"asset_id": "A1", "layer_name": "L1", **extra}
     return get_handler("asset_element_inventory")("A1", decoded)
 
 
-def test_element_inventory_top_level_labels_reach_row():
-    write = _inventory(originator_nation="ATL", releasable_to=[])
-    assert write.row["originator_nation"] == "ATL"
-    assert write.row["releasable_to"] == []
-
-
-def test_element_inventory_top_level_releasable_to_carried():
-    write = _inventory(originator_nation="ATL", releasable_to=["BDR"])
-    assert write.row["releasable_to"] == ["BDR"]
-
-
-def test_element_inventory_unlabelled_omits_both_keys():
+def test_element_inventory_is_labelled_from_the_record():
     write = _inventory()
-    assert "originator_nation" not in write.row
-    assert "releasable_to" not in write.row
+    assert write.labels_from_record == "A1"
+    assert write.mode == "upsert"
+    assert write.key_columns == ["id"]
 
 
-def test_element_inventory_nested_provenance_labels_carried():
+_LABEL_KEYS = ("originator_nation", "releasable_to", "label_key", "label")
+
+
+def test_element_inventory_top_level_labels_ignored():
+    write = _inventory(originator_nation="ATL", releasable_to=["BDR"],
+                       label_key="k", label={"a": 1})
+    assert not any(k in write.row for k in _LABEL_KEYS)
+    assert write.labels_from_record == "A1"
+
+
+def test_element_inventory_nested_provenance_labels_ignored():
     write = _inventory(provenance={"originator_nation": "ATL",
-                                   "releasable_to": ["BDR"]})
-    assert write.row["originator_nation"] == "ATL"
-    assert write.row["releasable_to"] == ["BDR"]
+                                   "releasable_to": ["BDR"],
+                                   "label_key": "k", "label": {"a": 1}})
+    assert not any(k in write.row for k in _LABEL_KEYS)
+    assert write.labels_from_record == "A1"
 
 
 # -- telemetry_latest: a deactivated asset returns when it reappears ----------

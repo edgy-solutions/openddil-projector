@@ -183,6 +183,13 @@ BAND_ROWS_REFUSED = Counter(
 for _type in ("openddil.element.band", "openddil.element.bandcount"):
     for _reason in ("no_label_record", "label_record_unlabelled"):
         BAND_ROWS_REFUSED.labels(type=_type, reason=_reason)
+INVENTORY_ROWS_HELD = Counter(
+    "openddil_inventory_rows_held_total",
+    "Inventory envelopes not written because the asset has no labels in this tier's label record",
+    ["reason"],
+)
+for _reason in ("no_label_record", "label_record_unlabelled"):
+    INVENTORY_ROWS_HELD.labels(reason=_reason)
 ELEMENT_LABEL_RESTAMPS = Counter(
     "openddil_element_label_restamps_total",
     "Assets whose element rows were restamped because their label record changed",
