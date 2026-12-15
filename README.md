@@ -65,8 +65,10 @@ Environment variables:
 | `KAFKA_BROKERS` | `redpanda-edge:9092` | Kafka bootstrap servers |
 | `POSTGRES_DSN` | `postgres://postgres:password@postgres-hq:5432/openddil` | Postgres connection string |
 | `PROJECTOR_CONFIG` | `/app/src/config/projector_config.yaml` | Config file path |
-| `PROJECTOR_DECLARATION_DIMS` | unset (off) | `1` carries `dims` and `declared_under` on asset_declaration rows |
-| `PROJECTOR_LABEL_APPEND` | unset (off) | `1` makes the labelled append (element band events) copy `label_key` and `label` from the tier record; needs the store migration that adds them to `tactical_events` |
+| `PROJECTOR_DECLARATION_DIMS` | unset (off) | `1` carries `dims` and `declared_under` on asset_declaration rows, accepts `source: amend-dims` (with `reason`) and archives replaced rows to asset_declaration_history |
+| `PROJECTOR_SITE_DECLARATIONS` | unset (off) | `1` loads the `site-declarations` mapping. Create the topic and the `site_declaration` table first |
+| `PROJECTOR_LABEL_APPEND` | unset (off) | `1` makes the labelled writes (element band events, and inventory rows when `PROJECTOR_INVENTORY_LABEL_FROM_RECORD` is on) copy `label_key` and `label` from the tier record; needs the store migration that adds them to `tactical_events` and `inventory_items` |
+| `PROJECTOR_INVENTORY_LABEL_FROM_RECORD` | unset (off) | `1` labels each `inventory_items` row from this tier's telemetry record of its asset instead of the envelope; a row whose asset has no record with a nation is held back (not written) and counted in `openddil_inventory_rows_held_total{reason}`. With `PROJECTOR_LABEL_APPEND=1` as well, the row also copies `label_key` and `label` |
 | `METRICS_PORT` | `8084` | Prometheus port |
 | `RATE_LIMIT_PER_SEC` | `10` | Per-asset UPSERT coalescing threshold |
 | `LOG_LEVEL` | `INFO` | Log level |

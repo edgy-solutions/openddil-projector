@@ -40,7 +40,7 @@ from edge_buffer_monitor import edge_buffer_loop
 from effector_declared_load import DeclaredLoadConfigError, load_declared_load
 from effector_sweep import effector_sweep_loop
 from munition_track_sweep import munition_track_sweep_loop
-from handlers import get_handler
+from handlers import asset_declaration, get_handler
 from handlers.asset_element_telemetry import (
     ENV_VAR as ELEMENT_STATE_ENV,
     ElementStateConfigError,
@@ -50,6 +50,7 @@ from link_monitor import link_monitor_enabled, link_monitor_loop
 from handlers.base import refuse_row
 from metrics import (
     BAND_ROWS_REFUSED,
+    INVENTORY_ROWS_HELD,
     DECODE_ERRORS,
     MESSAGES_CONSUMED,
     POSTGRES_ERRORS,
@@ -157,6 +158,11 @@ class ConsumerWorker:
         within the batch. Append topics keep every message."""
         if self.mapping.mode != "upsert":
             return batch
+        if (self.mapping.table == "asset_declaration"
+                and asset_declaration.DECLARATION_DIMS):
+            # Each record may replace the one before it and so belongs in
+            # the history; the last-wins collapse would drop the first.
+            return batch
         # dict preserves insertion order; re-inserting a key moves the value
         # but Python keeps original position — fine, we only need last value.
         by_key: dict[Any, Any] = {}
@@ -226,6 +232,11 @@ class ConsumerWorker:
         if rows_affected in ("no_label_record", "label_record_unlabelled"):
             # A record-labelled row this tier cannot label: refused, counted,
             # not a UPSERT. refuse_row rate-limits its own WARN.
+            if write.table == "inventory_items":
+                INVENTORY_ROWS_HELD.labels(reason=rows_affected).inc()
+                refuse_row(write.table, rows_affected,
+                           f"asset={write.labels_from_record}")
+                return
             row_type = write.row.get("type", "")
             BAND_ROWS_REFUSED.labels(type=row_type, reason=rows_affected).inc()
             refuse_row(write.table, rows_affected,
