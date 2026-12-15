@@ -479,6 +479,11 @@ def test_labelled_upsert_refusals(monkeypatch):
             revive=revive, row={"id": "i", "t": 1}))
     with pytest.raises(ValueError):
         PostgresPool.build_sql(_inv_write(sticky_label=True))
+    # a row archive_to itself would accept: the refusal is the combination's
+    with pytest.raises(ValueError, match="must not use archive_to"):
+        PostgresPool.build_sql(_inv_write(
+            archive_to="inventory_items_history",
+            row={"id": "a1:L1", "asset_id": "a1", "declared_at": "t"}))
     for extra in ("originator_nation", "releasable_to", "label_key", "label"):
         with pytest.raises(ValueError):
             PostgresPool.build_sql(_inv_write(row={"id": "i", extra: None}))

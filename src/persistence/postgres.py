@@ -114,7 +114,7 @@ class Write:
                 row is written only when that record carries a nation (an
                 upsert then also refreshes the stored label from the
                 record); `row` must not hold the label columns itself. Not
-                combined with `revive` or `sticky_label`.
+                combined with `revive`, `sticky_label` or `archive_to`.
     archive_to — upsert only: a history table. The statement first copies the
                 stored row for the key into it when the incoming row's
                 declared_at is newer than the stored one (see build_sql).
@@ -327,6 +327,11 @@ class PostgresPool:
                 raise ValueError(
                     "Write.labels_from_record upserts must not use "
                     "revive or sticky_label")
+            if write.archive_to is not None:
+                # The labelled statements return before the archive step, so
+                # the stored row would be replaced without being archived.
+                raise ValueError(
+                    "Write.labels_from_record must not use archive_to")
             if any(c in write.row for c in LABEL_COLUMNS):
                 raise ValueError(
                     "Write.labels_from_record rows must not carry "
