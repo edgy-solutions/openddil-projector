@@ -436,12 +436,53 @@ def aggregate_partition_key(provenance_dict: dict | None) -> str:
     wrong number wearing a right one's shape, which is the failure the
     partition exists to prevent.
 
+    This is the nation-mode class; in label mode see aggregate_class_from.
+
     The empty string is a REAL class -- the audience of contributors
     releasable to nobody -- so it must key a row rather than be treated as
     "no class".
     """
     prov = provenance_dict or {}
     return ",".join(sorted(prov.get("releasable_to") or []))
+
+
+def aggregate_class_from(provenance_dict: dict | None,
+                         handler_label: str = "aggregate") -> dict[str, Any] | None:
+    """The class columns of a region rollup row, or None when it has no class.
+
+    Nation mode (no provenance.label): exactly the old columns,
+    `releasability_class` from aggregate_partition_key plus
+    aggregate_releasability_from. No label columns.
+
+    Label mode (an `lk2:` key): the class IS the label key. The aggregator
+    sends one row per label class, and two of them, "ATL, no holder" and
+    "ATL, H1", can have the same releasable_to. The sorted releasable_to
+    would give both the same class and they would overwrite each other. The
+    key tells them apart, so it goes in `releasability_class`; the row also
+    carries label_key and label (from label_from). The projector never
+    computes or checks a key; the store does.
+
+    Any other key (`refused:...`, `lk1:...`) gives None and a count under
+    `handler_label`. A class row cannot be keyed without its lk2 key, and
+    writing it under the nation class would put it over the real nation
+    partial."""
+    prov = provenance_dict if isinstance(provenance_dict, dict) else {}
+    label = prov.get("label")
+    key = label.get("key") if isinstance(label, dict) else None
+    if not isinstance(key, str) or not key:
+        return {"releasability_class": aggregate_partition_key(prov),
+                **aggregate_releasability_from(prov)}
+    # Decided from the key before label_from runs, so a refused stamp is
+    # counted once, here, and not also under "label_from".
+    if key.startswith("refused:"):
+        refuse_row(handler_label, "rollup_label_refused")
+        return None
+    if not key.startswith("lk2:"):
+        refuse_row(handler_label, "rollup_label_not_lk2")
+        return None
+    return {"releasability_class": key,
+            **aggregate_releasability_from(prov),
+            **label_from(prov)}
 
 
 def resolve_origin_or_derive(

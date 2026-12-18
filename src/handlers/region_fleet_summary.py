@@ -15,7 +15,7 @@ from typing import Any
 
 from persistence import Write
 
-from .base import (aggregate_partition_key, aggregate_releasability_from,
+from .base import (aggregate_class_from,
                     now_utc, parse_timestamp)
 
 TABLE = "region_fleet_summary"
@@ -24,6 +24,10 @@ TABLE = "region_fleet_summary"
 def handle(key: str, decoded: dict[str, Any]) -> Write | None:
     region_id = decoded.get("region_id") or key
     if not region_id:
+        return None
+
+    cls = aggregate_class_from(decoded.get("provenance"), "region_fleet_summary")
+    if cls is None:
         return None
 
     row = {
@@ -45,9 +49,9 @@ def handle(key: str, decoded: dict[str, Any]) -> Write | None:
         # labelled-and-releasable-to-nobody is an answer, unlabelled is not.
         # One partial per releasability class; the class joins the key so
         # the classes upsert alongside each other rather than over one
-        # another. See aggregate_partition_key.
-        "releasability_class": aggregate_partition_key(decoded.get("provenance")),
-        **aggregate_releasability_from(decoded.get("provenance")),
+        # another. In label mode the class is the label key. See
+        # aggregate_class_from.
+        **cls,
     }
 
     return Write(
