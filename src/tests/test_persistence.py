@@ -7,6 +7,7 @@ import logging
 
 import pytest
 
+from handlers import get_handler
 from persistence import Revive, Write
 from persistence.postgres import PostgresPool
 
@@ -474,6 +475,13 @@ def test_guarded_upsert_sql_text_is_exact():
         'WHERE "asset_registry"."sync_rev" IS NULL '
         'OR "asset_registry"."sync_rev" <= EXCLUDED."sync_rev"'
     )
+
+
+def test_cm_state_guard_sql_ends_with_the_as_of_where():
+    write = get_handler("cm_state")("A1", {"asset_id": "A1", "as_of_ns": 5})
+    assert PostgresPool.build_sql(write).endswith(
+        'WHERE "asset_cm_state"."as_of" IS NULL '
+        'OR "asset_cm_state"."as_of" <= EXCLUDED."as_of"')
 
 
 def test_unguarded_upsert_sql_text_is_unchanged():
