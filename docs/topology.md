@@ -45,6 +45,16 @@ Notes:
   UPSERT-by-PK tables — latest state wins. The `tactical-events` stream
   maps to an append-only log with `ON CONFLICT (id) DO NOTHING` (a
   replayed CloudEvent is a harmless no-op) and a 24h retention pruner.
+- **`registry-sync` is tier-only and not in the default config.** The
+  `asset_registry_sync` handler (ADR-0032 part (c)) keeps a tier's
+  `asset_registry` in step with the compacted `registry-sync` topic (JSON,
+  key = `asset_id`). The mapping belongs in the tier projector config only;
+  the hub owns that table. It sets `tombstones: true` (default false): a
+  null value skips the decoder and reaches the handler as `decoded=None`,
+  which deletes the row. Upserts carry a stale-write guard on `sync_rev`
+  (applied only when the stored value is NULL or `<=` the record's `rev`),
+  never touch `last_observed_at` or the label columns, and the table is
+  never pruned (no `asset_ttl_hours`).
 - **One consumer group per topic** so consumer-group lag is per-topic and
   diagnosable in isolation.
 - **At-least-once.** A batch is drained, decoded, mapped, and written to

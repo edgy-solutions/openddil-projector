@@ -16,6 +16,7 @@ from . import (
     asset_correlation,
     asset_declaration,
     asset_fielding,
+    asset_registry_sync,
     asset_element_inventory,
     asset_element_telemetry,
     capability_state,
@@ -68,6 +69,9 @@ _REGISTRY: dict[str, Handler] = {
     "failure_episodes_withheld": failure_episodes_withheld.handle,
     "asset_correlation": asset_correlation.handle,
     "asset_fielding": asset_fielding.handle,
+    # ADR-0032 part (c): registry-sync -> asset_registry; mapping needs
+    # `tombstones: true`, never pruned, stale-write guarded.
+    "asset_registry_sync": asset_registry_sync.handle,
 }
 
 
