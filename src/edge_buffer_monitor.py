@@ -50,6 +50,7 @@ import os
 from confluent_kafka import Consumer, ConsumerGroupTopicPartitions, TopicPartition
 from confluent_kafka.admin import AdminClient
 
+from link_heartbeat import SenderIdentity
 from persistence import PostgresPool, Write
 
 log = logging.getLogger("projector.edge_buffer")
@@ -381,6 +382,9 @@ LINK_TRAFFIC_TOPICS = [
 ]
 LINK_HEARTBEAT_TOPIC = "link-heartbeat"
 
+# One identity per sender process: boot_id chosen at start, seq from 1.
+_SENDER = SenderIdentity()
+
 # The bridge lag the probe loop last computed, for the heartbeat to carry.
 # LAG_UNKNOWN until the first healthy probe.
 _last_bridge_lag = LAG_UNKNOWN
@@ -480,7 +484,10 @@ async def link_heartbeat_loop() -> None:
                 _warn_once("traffic-probe", "link-heartbeat: traffic probe failed: %s", exc)
                 offset_sum = None
             traffic = meter.observe(loop.time(), offset_sum)
-            payload = encode_heartbeat(LINK_ID, now_utc(), traffic, _last_bridge_lag)
+            payload = encode_heartbeat(
+                LINK_ID, now_utc(), traffic, _last_bridge_lag,
+                seq=_SENDER.next_seq(), boot_id=_SENDER.boot_id,
+            )
             if producer is None:
                 producer = Producer({"bootstrap.servers": KAFKA_BROKERS})
             producer.produce(LINK_HEARTBEAT_TOPIC, value=payload, key=LINK_ID.encode())

@@ -141,14 +141,14 @@ LINK_HEARTBEATS_PRODUCED = Counter(
 )
 LINK_HEARTBEATS_RECEIVED = Counter(
     "projector_link_heartbeats_received_total",
-    "Link heartbeats that arrived at HQ for an expected link id",
+    "Link heartbeats that arrived at the receiving tier for an expected link id",
     ["link_id"],
 )
 # reason: malformed (undecodable or empty link_id) or unexpected (id not in
 # LINK_EXPECTED_IDS). Present at 0 from startup, as above.
 LINK_HEARTBEATS_REJECTED = Counter(
     "projector_link_heartbeats_rejected_total",
-    "Link heartbeat payloads skipped by the HQ link monitor",
+    "Link heartbeat payloads skipped by the link monitor",
     ["reason"],
 )
 for _reason in ("malformed", "unexpected"):

@@ -446,7 +446,7 @@ async def lag_loop(workers: list[ConsumerWorker]) -> None:
 
 def start_monitor_tasks(pool: PostgresPool) -> list[asyncio.Task]:
     """The two env-gated monitors: the edge buffer monitor (which also hosts
-    the link heartbeat, gated by LINK_HEARTBEAT_ENABLED) and the HQ link
+    the link heartbeat, gated by LINK_HEARTBEAT_ENABLED) and the link
     monitor (LINK_MONITOR_ENABLED, default off)."""
     tasks: list[asyncio.Task] = []
     if os.getenv("BUFFER_MONITOR_ENABLED", "true").lower() == "true":

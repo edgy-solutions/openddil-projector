@@ -7,7 +7,9 @@
 #
 # Generated proto stubs are NOT baked into the image — they are mounted from
 # openddil-contracts/gen/python at runtime (see docker-compose.override.yml),
-# matching how cm-service and faust-edge consume contracts.
+# matching how cm-service and faust-edge consume contracts. The link view's
+# rules (the openddil_link package) are hand-written Python in the same
+# repository, openddil-contracts/lib/python, and are mounted the same way.
 # =============================================================================
 
 # ---------- Stage 1: Builder ----------
@@ -35,8 +37,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY --from=builder /opt/venv /opt/venv
 ENV PATH="/opt/venv/bin:$PATH"
 ENV PYTHONUNBUFFERED=1
-# /proto = openddil-contracts/gen/python (mounted), /app/src = projector code
-ENV PYTHONPATH=/proto:/app/src
+# /proto = openddil-contracts/gen/python (mounted),
+# /contracts-lib = openddil-contracts/lib/python (mounted),
+# /app/src = projector code
+ENV PYTHONPATH=/proto:/contracts-lib:/app/src
 
 WORKDIR /app
 COPY src /app/src

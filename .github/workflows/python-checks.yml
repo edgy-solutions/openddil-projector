@@ -86,7 +86,7 @@ jobs:
         with:
           path: openddil-projector
 
-      - name: Checkout contracts (sibling — supplies proto/, NOT gen/)
+      - name: Checkout contracts (sibling — supplies proto/ and lib/python, NOT gen/)
         uses: actions/checkout@v4
         with:
           repository: edgy-solutions/openddil-contracts
@@ -158,9 +158,14 @@ jobs:
           # gencode/runtime mismatch above passed a file count and failed
           # every import. This is the check that would have caught it at the
           # step that caused it instead of during collection.
-          PYTHONPATH=gen/python python -c "
+          # openddil_link (the link view's rules) is hand-written, not
+          # generated: it comes from the same checkout, under lib/python, and
+          # the suite's conftest puts it on the path.
+          PYTHONPATH=gen/python:lib/python python -c "
           from openddil.telemetry.v1 import telemetry_pb2
           from openddil.configuration.v1 import as_maintained_pb2
+          from openddil.link.v1 import link_heartbeat_pb2
+          from openddil_link import Thresholds, decide
           print('bindings import cleanly under protobuf', __import__('google.protobuf', fromlist=['x']).__version__)
           "
 

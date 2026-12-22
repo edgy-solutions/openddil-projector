@@ -7,6 +7,8 @@ mapped to the LINK_TRAFFIC_* enum only at the wire boundary.
 """
 from __future__ import annotations
 
+import itertools
+import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
@@ -26,13 +28,37 @@ class Heartbeat:
     emitted_at: datetime
     traffic: str
     bridge_lag: int
+    seq: int = 0          # 0 = the sender sets no seq: loss is unknown
+    boot_id: str = ""     # "" = the sender sets no boot id
 
 
-def encode_heartbeat(link_id: str, emitted_at: datetime, traffic: str, bridge_lag: int) -> bytes:
+class SenderIdentity:
+    """What one sender process stamps on its heartbeats: a random `boot_id`
+    chosen once at start, so a restart's seq reset is not read as loss, and a
+    `seq` that starts at 1 and adds 1 per heartbeat."""
+
+    def __init__(self) -> None:
+        self.boot_id = uuid.uuid4().hex
+        self._seq = itertools.count(1)
+
+    def next_seq(self) -> int:
+        return next(self._seq)
+
+
+def encode_heartbeat(
+    link_id: str,
+    emitted_at: datetime,
+    traffic: str,
+    bridge_lag: int,
+    seq: int = 0,
+    boot_id: str = "",
+) -> bytes:
     msg = pb.LinkHeartbeat(
         link_id=link_id,
         traffic=pb.LinkTraffic.Value("LINK_TRAFFIC_" + traffic),
         bridge_lag=int(bridge_lag),
+        seq=int(seq),
+        boot_id=boot_id,
     )
     msg.emitted_at.FromDatetime(emitted_at.astimezone(timezone.utc))
     return msg.SerializeToString()
@@ -53,4 +79,6 @@ def decode_heartbeat(raw: bytes) -> Heartbeat:
         emitted_at=msg.emitted_at.ToDatetime(tzinfo=timezone.utc),
         traffic=traffic,
         bridge_lag=msg.bridge_lag,
+        seq=msg.seq,
+        boot_id=msg.boot_id,
     )

@@ -51,12 +51,15 @@ def test_steady_60s_one_change_write_then_heartbeats_at_30_and_60():
     assert [(t, k) for t, _, k, _ in ev] == [(0, "change"), (30, "heartbeat"), (60, "heartbeat")]
 
 
-def test_heartbeat_write_columns_are_exactly_the_four():
+def test_heartbeat_write_columns_are_exactly_the_liveness_set():
     mon, planner = _mon(), lm.LinkWritePlanner(HB)
     ev = _drive(mon, planner, range(0, 33, 2), lambda t: {"e1": "ACTIVE"})
     w = [w for _, _, k, w in ev if k == "heartbeat"][0]
     assert w.mode == "update" and w.key_columns == ["id"]
-    assert set(w.row) == {"id", "updated_at", "last_heartbeat_at", "heartbeat_age_s", "bridge_lag"}
+    assert set(w.row) == {
+        "id", "updated_at", "last_heartbeat_at", "heartbeat_age_s", "bridge_lag",
+        "last_heard_at", "backlog", "loss_ratio", "decided_at",
+    }
     full = [w for _, _, k, w in ev if k == "change"][0]
     assert full.mode == "upsert"
 

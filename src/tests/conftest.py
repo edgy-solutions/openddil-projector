@@ -26,6 +26,12 @@ _GEN = _REPO_ROOT / "openddil-contracts" / "gen" / "python"
 if _GEN.is_dir():
     sys.path.insert(0, str(_GEN))
 
+# The link view's rules (openddil_link) are hand-written Python, not generated:
+# they sit in the same sibling repository, under lib/python.
+_LIB = _REPO_ROOT / "openddil-contracts" / "lib" / "python"
+if _LIB.is_dir():
+    sys.path.insert(0, str(_LIB))
+
 # ---------------------------------------------------------------------------
 # THE STUBS MUST EXIST, AND THEIR ABSENCE MUST SAY SO
 # ---------------------------------------------------------------------------
