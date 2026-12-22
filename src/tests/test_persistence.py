@@ -454,3 +454,54 @@ def test_labelled_append_retries_an_outage_and_never_returns_a_refusal(
     pool._pool = _FakePool()
     assert asyncio.run(pool.execute(_band_write())) == "inserted"
     assert len(delays) == 3
+
+
+# -- stale-write guard and delete mode ---------------------------------------
+
+def _guarded_write(**kw):
+    return Write(
+        table="asset_registry", mode="upsert", key_columns=["asset_id"],
+        row={"asset_id": "A1", "edge_id": "e1", "sync_rev": 5},
+        guard=("sync_rev",), **kw)
+
+
+def test_guarded_upsert_sql_text_is_exact():
+    assert PostgresPool.build_sql(_guarded_write()) == (
+        'INSERT INTO "asset_registry" ("asset_id", "edge_id", "sync_rev") '
+        "VALUES ($1, $2, $3) "
+        'ON CONFLICT ("asset_id") DO UPDATE SET '
+        '"edge_id" = EXCLUDED."edge_id", "sync_rev" = EXCLUDED."sync_rev" '
+        'WHERE "asset_registry"."sync_rev" IS NULL '
+        'OR "asset_registry"."sync_rev" <= EXCLUDED."sync_rev"'
+    )
+
+
+def test_unguarded_upsert_sql_text_is_unchanged():
+    write = Write(table="asset_cm_state", mode="upsert",
+                  key_columns=["asset_id"],
+                  row={"asset_id": "A1", "lifecycle": "L"})
+    assert PostgresPool.build_sql(write) == (
+        'INSERT INTO "asset_cm_state" ("asset_id", "lifecycle") '
+        "VALUES ($1, $2) "
+        'ON CONFLICT ("asset_id") DO UPDATE SET '
+        '"lifecycle" = EXCLUDED."lifecycle"'
+    )
+
+
+def test_guard_needs_upsert_and_a_column_in_the_row():
+    with pytest.raises(ValueError):
+        PostgresPool.build_sql(Write(
+            table="t", mode="append", key_columns=["id"],
+            row={"id": 1, "r": 1}, guard=("r",)))
+    with pytest.raises(ValueError):
+        PostgresPool.build_sql(Write(
+            table="t", mode="upsert", key_columns=["id"],
+            row={"id": 1}, guard=("r",)))
+
+
+def test_delete_sql_text_is_exact():
+    write = Write(table="asset_registry", mode="delete",
+                  key_columns=["asset_id"], row={"asset_id": "A1"})
+    assert PostgresPool.build_sql(write) == (
+        'DELETE FROM "asset_registry" WHERE "asset_id" = $1')
+    assert PostgresPool._bind_values(write) == ["A1"]

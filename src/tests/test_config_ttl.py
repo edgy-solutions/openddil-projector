@@ -146,3 +146,38 @@ def test_element_telemetry_custom_with_ttl_accepted(tmp_path, monkeypatch):
     cfg = load_config(_write_yaml(tmp_path, _element_yaml(
         "            mode: custom\n            asset_ttl_hours: 24")))
     assert cfg.mappings[0].asset_ttl_hours == 24
+
+
+def test_tombstones_defaults_false_and_parses_true(tmp_path, monkeypatch):
+    monkeypatch.delenv("PROJECTOR_ASSET_TTL_HOURS", raising=False)
+    cfg = load_config(_write_yaml(tmp_path, """
+        mappings:
+          - topic: a
+            handler: telemetry_latest
+            table: telemetry_latest_state
+            consumer_group: g1
+            decode_as: json
+          - topic: b
+            handler: telemetry_latest
+            table: telemetry_latest_state
+            consumer_group: g2
+            decode_as: json
+            tombstones: true
+    """))
+    assert [m.tombstones for m in cfg.mappings] == [False, True]
+
+
+def test_asset_ttl_hours_on_asset_registry_is_rejected(tmp_path, monkeypatch):
+    monkeypatch.delenv("PROJECTOR_ASSET_TTL_HOURS", raising=False)
+    import pytest
+    with pytest.raises(ValueError, match="asset_registry"):
+        load_config(_write_yaml(tmp_path, """
+            mappings:
+              - topic: registry-sync
+                handler: telemetry_latest
+                table: asset_registry
+                consumer_group: g
+                decode_as: json
+                tombstones: true
+                asset_ttl_hours: 24
+        """))
