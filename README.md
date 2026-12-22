@@ -105,6 +105,10 @@ pytest
 Handlers and decoders are pure functions — unit tests need no live Kafka or
 Postgres.
 
+## SBOMs
+
+CI publishes CycloneDX JSON SBOMs as workflow artifacts: `sbom-projector.cdx.json` (the image built by `docker-build.yml`) and `sbom-source.cdx.json` (the repository source, from `sbom.yml`). Download them from the run's Artifacts section.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).

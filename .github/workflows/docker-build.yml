@@ -69,9 +69,44 @@ jobs:
           echo "tags=$T" >> "$GITHUB_OUTPUT"
 
       - name: Build projector
+        id: build
         uses: docker/build-push-action@v6
         with:
           context: .
           file: ./Dockerfile
           push: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+          # Only when nothing is pushed (a fork pull request): load the image
+          # into the runner so it can be scanned.
+          load: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
           tags: ${{ steps.tags.outputs.tags }}
+
+      # The pushed digest when the image was pushed, else the image loaded
+      # locally under its :sha-<7> tag.
+      - name: Resolve image to scan
+        id: scan
+        env:
+          PUSHED: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          REG=ghcr.io/${{ github.repository_owner }}/openddil/projector
+          if [ "$PUSHED" = "true" ]; then
+            echo "image=$REG@$DIGEST" >> "$GITHUB_OUTPUT"
+          else
+            echo "image=$REG:sha-${HEAD_SHA:0:7}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Generate SBOM (projector)
+        uses: anchore/sbom-action@v0.24.4
+        with:
+          image: ${{ steps.scan.outputs.image }}
+          format: cyclonedx-json
+          output-file: sbom-projector.cdx.json
+          upload-artifact: false
+          upload-release-assets: false
+
+      - name: Upload SBOM (projector)
+        uses: actions/upload-artifact@v4
+        with:
+          name: sbom-projector.cdx.json
+          path: sbom-projector.cdx.json
