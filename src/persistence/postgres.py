@@ -113,9 +113,11 @@ class Write:
                 (telemetry_latest_state at this tier) labels the row. The
                 row is inserted only when that record carries a nation;
                 `row` must not hold the label columns itself.
-    archive_to — upsert only: a history table. The statement first copies the
-                stored row for the key into it when the incoming row's
-                declared_at is newer than the stored one (see build_sql).
+    archive_to — upsert only: a history table. The incoming row replaces the
+                stored row for the key only when its declared_at is newer
+                than the stored one; the statement then first copies the
+                stored row into the history. A same or older declared_at
+                changes nothing (see build_sql).
     """
 
     table: str
@@ -427,10 +429,15 @@ class PostgresPool:
             # One statement, so an outage is retried like any write. Both
             # parts see one snapshot, so the CTE copies the OLD row. The
             # copy is by column name: every column of `row` except
-            # updated_at, plus replaced_at. Same or older declared_at
-            # archives nothing. The history's PK (asset_id, declared_at)
-            # makes a replay a no-op (bare ON CONFLICT DO NOTHING).
+            # updated_at, plus replaced_at. The current row is replaced, and
+            # the old one copied, only when the incoming declared_at is
+            # strictly newer than the stored one. A same or older declared_at
+            # leaves the current row and the history as they are. The
+            # history's PK (asset_id, declared_at) makes a replay a no-op
+            # (bare ON CONFLICT DO NOTHING).
             t = write.table
+            upsert_sql += (f' WHERE "{t}"."declared_at" < '
+                           'EXCLUDED."declared_at"')
             copied = ", ".join(f'"{c}"' for c in cols if c != "updated_at")
             src = ", ".join(f'"{t}"."{c}"' for c in cols if c != "updated_at")
             where = " AND ".join(
