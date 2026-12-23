@@ -50,6 +50,7 @@ from link_monitor import link_monitor_enabled, link_monitor_loop
 from handlers.base import refuse_row
 from metrics import (
     BAND_ROWS_REFUSED,
+    DECLARATION_NOT_NEWER_DROPPED,
     DECODE_ERRORS,
     MESSAGES_CONSUMED,
     POSTGRES_ERRORS,
@@ -227,6 +228,13 @@ class ConsumerWorker:
             # written.
             log.info("removal for unknown asset %s dropped", key)
             REMOVAL_UNKNOWN_ASSET_DROPPED.labels(table=write.table).inc()
+            return
+        if write.archive_to is not None and rows_affected == 0:
+            # The declared_at guard left the stored row alone: an older
+            # record, a same-time amend or a redelivery. Counted, not an
+            # UPSERT; the key only, never the record.
+            log.info("declaration for %s not newer than the stored one, dropped", key)
+            DECLARATION_NOT_NEWER_DROPPED.labels(table=write.table).inc()
             return
         if rows_affected in ("no_label_record", "label_record_unlabelled"):
             # A record-labelled row this tier cannot label: refused, counted,

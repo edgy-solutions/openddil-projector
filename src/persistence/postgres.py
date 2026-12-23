@@ -495,8 +495,10 @@ class PostgresPool:
         (`labels_from_record`) returns one of LABELLED_APPEND_OUTCOMES; a
         store outage is retried here like any write, so a refusal is only
         ever the record's answer. Other modes are unchanged: no
-        caller of "upsert"/"append" reads a return value today, so this
-        stays None for them rather than guessing at a meaning.
+        caller of an ordinary "upsert"/"append" reads a return value, so this
+        stays None for them rather than guessing at a meaning. An upsert with
+        `archive_to` also returns the count: 1 when the row was inserted or
+        replaced, 0 when the declared_at guard left the stored row alone.
         """
         if self._pool is None:
             raise RuntimeError("PostgresPool.execute called before connect()")
@@ -511,7 +513,8 @@ class PostgresPool:
                     return self.labelled_append_outcome(rec[0], rec[1], rec[2])
                 async with self._pool.acquire() as conn:
                     result = await conn.execute(sql, *values)
-                if write.mode == "update":
+                if write.mode == "update" or (write.mode == "upsert"
+                                              and write.archive_to is not None):
                     try:
                         return int(result.split()[-1])
                     except (ValueError, IndexError):  # pragma: no cover

@@ -55,6 +55,15 @@ REMOVAL_UNKNOWN_ASSET_DROPPED = Counter(
 # cannot drop".
 REMOVAL_UNKNOWN_ASSET_DROPPED.labels(table="telemetry_latest_state")
 
+DECLARATION_NOT_NEWER_DROPPED = Counter(
+    "projector_declaration_not_newer_dropped_total",
+    "Declarations left unwritten because their declared_at is not newer than "
+    "the stored one (an older record, a same-time amend, or a redelivery)",
+    ["table"],
+)
+# Present at 0 from startup, same reasoning as above.
+DECLARATION_NOT_NEWER_DROPPED.labels(table="asset_declaration")
+
 # -- effector_launch (launch-record admission/termination) -------------------
 # Unprefixed -- a deliberate departure from this module's own `projector_*`
 # convention, which every other counter here follows, so these names stay

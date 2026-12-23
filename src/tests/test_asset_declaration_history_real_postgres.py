@@ -202,3 +202,15 @@ async def test_one_batch_older_then_newer_ends_with_the_older_archived(pool):
     await _batch(pool, [_amended(2, "r2", "H2"), _amended(3, "r3", "H3")])
     assert await _both(pool) == ([(3, {"holder": ["H3"]}, "amend-dims", "r3")],
                                  [(2, {"holder": ["H2"]}, "amend-dims", "r2")])
+
+
+async def _exec(pool, rec):
+    return await pool.execute(asset_declaration.handle(rec["asset_id"], rec))
+
+
+async def test_execute_reports_one_for_a_written_declaration_and_zero_for_a_dropped_one(pool):
+    assert await _exec(pool, _amended(2, "r2", "H2")) == 1      # first insert
+    assert await _exec(pool, _amended(3, "r3", "H3")) == 1      # older then newer
+    assert await _exec(pool, _amended(2, "r2", "H2")) == 0      # newer then older
+    assert await _exec(pool, _amended(3, "other", "HX")) == 0   # same-time amend
+    assert await _exec(pool, _amended(3, "r3", "H3")) == 0      # exact replay
