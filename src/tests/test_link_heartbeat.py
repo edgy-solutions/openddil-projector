@@ -360,7 +360,7 @@ def test_main_starts_neither_when_flags_off(monkeypatch):
         started.append(1)
 
     monkeypatch.setattr(main, "edge_buffer_loop", fake)
-    monkeypatch.setattr(main, "link_monitor_loop", fake)
+    monkeypatch.setattr(main, "_load_link_monitor_loop", lambda: fake)
     monkeypatch.setenv("BUFFER_MONITOR_ENABLED", "false")
     monkeypatch.delenv("LINK_MONITOR_ENABLED", raising=False)
 
@@ -374,3 +374,11 @@ def test_main_starts_neither_when_flags_off(monkeypatch):
 
     monkeypatch.setenv("LINK_MONITOR_ENABLED", "true")
     assert len(asyncio.run(go())) == 1 and started == [1]
+
+
+def test_no_link_monitor_task_when_the_loader_returns_none(monkeypatch):
+    import main
+    monkeypatch.setattr(main, "_load_link_monitor_loop", lambda: None)
+    monkeypatch.setenv("BUFFER_MONITOR_ENABLED", "false")
+    monkeypatch.setenv("LINK_MONITOR_ENABLED", "true")
+    assert main.start_monitor_tasks(object()) == []

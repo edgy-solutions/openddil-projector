@@ -141,18 +141,67 @@ LINK_HEARTBEATS_PRODUCED = Counter(
 )
 LINK_HEARTBEATS_RECEIVED = Counter(
     "projector_link_heartbeats_received_total",
-    "Link heartbeats that arrived at HQ for an expected link id",
+    "Link heartbeats that arrived at the receiving tier for an expected link id",
     ["link_id"],
 )
 # reason: malformed (undecodable or empty link_id) or unexpected (id not in
 # LINK_EXPECTED_IDS). Present at 0 from startup, as above.
 LINK_HEARTBEATS_REJECTED = Counter(
     "projector_link_heartbeats_rejected_total",
-    "Link heartbeat payloads skipped by the HQ link monitor",
+    "Link heartbeat payloads skipped by the link monitor",
     ["reason"],
 )
 for _reason in ("malformed", "unexpected"):
     LINK_HEARTBEATS_REJECTED.labels(reason=_reason)
+# A heartbeat the gap rule did not count, by link and reason: duplicate,
+# older_sender, unsequenced or outside_window. The link ids come from
+# LINK_EXPECTED_IDS, so (like the received counter) a series appears with the
+# first such heartbeat.
+LINK_HEARTBEATS_NOT_COUNTED = Counter(
+    "projector_link_heartbeats_not_counted_total",
+    "Link heartbeats the loss tally did not count, by link and reason",
+    ["link_id", "reason"],
+)
+# A link_status row write that raised (for example a missing column). The
+# monitor logs it and goes on, so this counter is how it shows. Present at 0
+# from startup (no labels).
+LINK_STATUS_WRITE_FAILURES = Counter(
+    "projector_link_status_write_failures_total",
+    "link_status row writes by the link monitor that raised",
+)
+# A link_status write pass that raised outside the write itself (building the
+# rows or planning a write). The monitor logs it and starts the next pass.
+# Present at 0 from startup (no labels).
+LINK_STATUS_PASS_FAILURES = Counter(
+    "projector_link_status_pass_failures_total",
+    "link_status write passes by the link monitor that raised outside the write",
+)
+# A link's row that could not be built, planned or recorded in a write pass;
+# that link is skipped for the pass and the others are still written. The
+# label is a configured expected link id, so the set is bounded.
+LINK_STATUS_ROW_FAILURES = Counter(
+    "projector_link_status_row_failures_total",
+    "link_status rows skipped by the link monitor because the row failed, by link",
+    ["link_id"],
+)
+# What the link monitor's consumer dropped or failed on. kind: message (a
+# consumer error message), ingest (an exception while taking one heartbeat) or
+# consumer (an exception in the consume loop, such as opening the consumer).
+# Present at 0 from startup, as above.
+LINK_HEARTBEAT_CONSUME_ERRORS = Counter(
+    "projector_link_heartbeat_consume_errors_total",
+    "Link heartbeat consume failures in the link monitor, by kind",
+    ["kind"],
+)
+for _kind in ("message", "ingest", "consumer"):
+    LINK_HEARTBEAT_CONSUME_ERRORS.labels(kind=_kind)
+# 1 when LINK_MONITOR_ENABLED is true and the link monitor was not started
+# because one of its settings was refused, else 0. Present at 0 from startup.
+LINK_MONITOR_SETTING_REFUSED = Gauge(
+    "projector_link_monitor_setting_refused",
+    "1 when the link monitor's switch is on and a setting was refused, so it did not start",
+)
+LINK_MONITOR_SETTING_REFUSED.set(0)
 
 # -- asset_element_state (change-only element rows) ---------------------------
 # No tier label: no metric in this module carries one (each projector instance

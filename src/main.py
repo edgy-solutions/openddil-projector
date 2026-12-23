@@ -46,11 +46,12 @@ from handlers.asset_element_telemetry import (
     ElementStateConfigError,
     configure as configure_element_state,
 )
-from link_monitor import link_monitor_enabled, link_monitor_loop
+from link_switch import link_monitor_enabled
 from handlers.base import refuse_row
 from metrics import (
     BAND_ROWS_REFUSED,
     DECODE_ERRORS,
+    LINK_MONITOR_SETTING_REFUSED,
     MESSAGES_CONSUMED,
     POSTGRES_ERRORS,
     REMOVAL_UNKNOWN_ASSET_DROPPED,
@@ -444,15 +445,51 @@ async def lag_loop(workers: list[ConsumerWorker]) -> None:
             await loop.run_in_executor(None, w.update_lag_gauge)
 
 
+def _load_link_monitor_loop():
+    """Import the link monitor only when its switch is on. It needs the
+    `openddil_link` package (the contracts library, mounted at /contracts-lib);
+    without it, stop with one clear line instead of a bare traceback."""
+    try:
+        from link_monitor import link_monitor_loop
+    except ImportError as exc:
+        log.critical(
+            "LINK_MONITOR_ENABLED is true but the package openddil_link cannot be "
+            "imported (%s, module %s); mount the contracts library at /contracts-lib "
+            "and put it on PYTHONPATH, or unset LINK_MONITOR_ENABLED",
+            type(exc).__name__, exc.name,
+        )
+        raise SystemExit(1) from None
+    except ValueError as exc:
+        # link_monitor reads its settings at import and refuses each one with
+        # LinkSettingError, whose message names the variable and the rule and
+        # never the value. LinkSettingError cannot be imported here, so tell it
+        # apart by class name. Any other ValueError is not a setting refusal:
+        # it propagates like any other unexpected import error.
+        if type(exc).__name__ != "LinkSettingError":
+            raise
+        detail = str(exc)
+        LINK_MONITOR_SETTING_REFUSED.set(1)
+        log.critical(
+            "LINK_MONITOR_ENABLED is true but a link monitor setting was refused: "
+            "%s; the link monitor is not started and no link_status row will be "
+            "written; the rest of the projector runs; fix the setting and restart",
+            detail,
+        )
+        return None
+    return link_monitor_loop
+
+
 def start_monitor_tasks(pool: PostgresPool) -> list[asyncio.Task]:
     """The two env-gated monitors: the edge buffer monitor (which also hosts
-    the link heartbeat, gated by LINK_HEARTBEAT_ENABLED) and the HQ link
+    the link heartbeat, gated by LINK_HEARTBEAT_ENABLED) and the link
     monitor (LINK_MONITOR_ENABLED, default off)."""
     tasks: list[asyncio.Task] = []
     if os.getenv("BUFFER_MONITOR_ENABLED", "true").lower() == "true":
         tasks.append(asyncio.create_task(edge_buffer_loop(pool)))
     if link_monitor_enabled():
-        tasks.append(asyncio.create_task(link_monitor_loop(pool)))
+        loop_fn = _load_link_monitor_loop()
+        if loop_fn is not None:
+            tasks.append(asyncio.create_task(loop_fn(pool)))
     return tasks
 
 
