@@ -417,14 +417,20 @@ class LinkState:
 
     def _observe_backlog(self, link_id: str, lag: int, now_mono: float) -> None:
         """Track since when bridge_lag has been rising strictly from one
-        arrival to the next. A fall, a level reading or -1 resets it."""
+        arrival to the next. A fall, a level reading or -1 resets it, and a rise
+        across a gap longer than down_after_s restarts the timer."""
         prev = self._lag.get(link_id)
         if lag < 0:
             self._lag.pop(link_id, None)
             return
         since = None
         if prev is not None and lag > prev[0]:
-            since = prev[1] if prev[1] is not None else prev[2]
+            if now_mono - prev[2] > self._th.down_after_s:
+                # A rise measured across a silence is not growth: start again
+                # from this arrival.
+                since = now_mono
+            else:
+                since = prev[1] if prev[1] is not None else prev[2]
         self._lag[link_id] = (lag, since, now_mono)
 
     def _decide(self, link_id: str, band: str, now_mono: float):

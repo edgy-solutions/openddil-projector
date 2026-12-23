@@ -483,3 +483,27 @@ def test_loss_ratio_outside_zero_to_one_is_refused(bad):
 def test_empty_variable_gives_the_default():
     th, _ = lm.thresholds_from_env({"LINK_LOSS_WINDOW": "", "LINK_HEARTBEAT_PERIOD_S": "  "})
     assert th.loss_window == 60 and th.heartbeat_period_s == 2.0
+
+
+# -- the backlog timer across a silence -------------------------------------------
+
+def test_backlog_growth_does_not_span_a_silence(monkeypatch):
+    seen = []
+    real = lm.decide
+
+    def spy(obs, th):
+        seen.append(obs.backlog_growing_for_s)
+        return real(obs, th)
+
+    monkeypatch.setattr(lm, "decide", spy)
+    mon = _mon()
+    for t, lag in ((0.0, 1), (2.0, 2), (4.0, 3)):
+        mon.ingest(_hb(lag=lag), t)
+    mon.rows(5.0)
+    assert seen[-1] == pytest.approx(5.0)                 # a real rise: growing since t=0
+    mon.ingest(_hb(lag=4), 100.0)                         # after a cut far longer than down_after
+    mon.rows(101.0)
+    assert seen[-1] <= 1.0 + 1e-9                         # not 101 s
+    mon.ingest(_hb(lag=5), 102.0)
+    mon.rows(103.0)
+    assert seen[-1] == pytest.approx(3.0)                 # growth counts again from the arrival at 100
