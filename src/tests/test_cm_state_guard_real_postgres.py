@@ -19,7 +19,10 @@ import uuid
 
 import pytest
 
+import main
+from config import Mapping
 from handlers import get_handler
+from metrics import STALE_WRITE_DROPPED, UPSERTS
 from persistence.postgres import PostgresPool
 
 DSN = os.environ.get("PROJECTOR_TEST_PG_DSN")
@@ -168,3 +171,76 @@ async def test_newer_labels_survive_an_older_record(pool_and_table):
     assert row["originator_nation"] == "BDR"
     assert list(row["releasable_to"]) == ["ATL"]
     assert json.loads(row["label"]) == {"n": "NEW"}
+
+
+# -- the drop is counted through the real _persist path ----------------------
+
+def _stale(table):
+    return STALE_WRITE_DROPPED.labels(table=table)._value.get()
+
+
+def _upserts(table):
+    return UPSERTS.labels(table=table)._value.get()
+
+
+def _worker(pool, table):
+    handler = get_handler("cm_state")
+    worker = main.ConsumerWorker.__new__(main.ConsumerWorker)
+    worker.mapping = Mapping(
+        topic="t", handler="cm_state", table=table, consumer_group="g",
+        decode_as="json", mode="upsert")
+    worker._pool = pool
+    worker._handler = lambda key, decoded: dataclasses.replace(
+        handler(key, decoded), table=table)
+    worker._decode = lambda raw: raw
+    return worker
+
+
+class _Msg:
+    def __init__(self, value):
+        self._value = value
+
+    def value(self):
+        return self._value
+
+    def key(self):
+        return b"A1"
+
+
+async def _persist(pool, table, record):
+    await _worker(pool, table)._persist(_Msg(record))
+
+
+async def test_older_record_is_counted_and_row_keeps_newer_values(pool_and_table):
+    pool, table = pool_and_table
+    await _persist(pool, table, _rec(T2, overall_status=4))
+    before = _stale(table)
+    await _persist(pool, table, _rec(T1, overall_status=1))
+    assert _stale(table) == before + 1
+    row = await _row(pool, table)
+    assert _ns(row) == T2
+    assert row["overall_status"] == "CONFIG_STATUS_NOT_MISSION_CAPABLE"
+
+
+async def test_record_with_no_as_of_against_a_dated_row_is_counted(pool_and_table):
+    pool, table = pool_and_table
+    await _persist(pool, table, _rec(T1))
+    before = _stale(table)
+    await _persist(pool, table, _rec(None, baseline_id="B2"))
+    assert _stale(table) == before + 1
+
+
+async def test_equal_as_of_is_an_upsert_and_not_counted(pool_and_table):
+    pool, table = pool_and_table
+    await _persist(pool, table, _rec(T1))
+    stale, ups = _stale(table), _upserts(table)
+    await _persist(pool, table, _rec(T1, baseline_id="B2"))
+    assert _stale(table) == stale
+    assert _upserts(table) == ups + 1
+
+
+async def test_execute_returns_one_for_written_and_zero_for_dropped(pool_and_table):
+    pool, table = pool_and_table
+    assert await pool.execute(_write(_rec(T2), table)) == 1
+    assert await pool.execute(_write(_rec(T3), table)) == 1
+    assert await pool.execute(_write(_rec(T1), table)) == 0

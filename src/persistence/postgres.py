@@ -431,9 +431,10 @@ class PostgresPool:
         their own DELETE/UPDATE counts). A labelled append
         (`labels_from_record`) returns one of LABELLED_APPEND_OUTCOMES; a
         store outage is retried here like any write, so a refusal is only
-        ever the record's answer. Other modes are unchanged: no
-        caller of "upsert"/"append" reads a return value today, so this
-        stays None for them rather than guessing at a meaning.
+        ever the record's answer. An upsert with a `guard` returns its row
+        count too: 1 = inserted or replaced, 0 = the guard left the stored
+        row alone. Unguarded upserts and appends return None: no caller
+        reads a return value for them, so none is invented.
         """
         if self._pool is None:
             raise RuntimeError("PostgresPool.execute called before connect()")
@@ -448,7 +449,8 @@ class PostgresPool:
                     return self.labelled_append_outcome(rec[0], rec[1], rec[2])
                 async with self._pool.acquire() as conn:
                     result = await conn.execute(sql, *values)
-                if write.mode == "update":
+                if write.mode == "update" or (
+                        write.mode == "upsert" and write.guard is not None):
                     try:
                         return int(result.split()[-1])
                     except (ValueError, IndexError):  # pragma: no cover

@@ -110,7 +110,8 @@ def handle(key: str, decoded: dict[str, Any]) -> Write | None:
         # record must not overwrite a newer row. An equal as_of rewrites. A
         # record with no as_of applies only while the stored as_of is also
         # NULL, because NULL <= x is not true in SQL, so it never replaces a
-        # dated row.
+        # dated row. Each such drop is counted in
+        # projector_stale_write_dropped_total{table="asset_cm_state"}.
         guard=("as_of",),
         jsonb_columns={
             "installed",

@@ -55,6 +55,15 @@ REMOVAL_UNKNOWN_ASSET_DROPPED = Counter(
 # cannot drop".
 REMOVAL_UNKNOWN_ASSET_DROPPED.labels(table="telemetry_latest_state")
 
+STALE_WRITE_DROPPED = Counter(
+    "projector_stale_write_dropped_total",
+    "Guarded upserts left unwritten because the stored row is newer, or the "
+    "record carries no value for the guard column",
+    ["table"],
+)
+# Present at 0 from startup, same reasoning as above.
+STALE_WRITE_DROPPED.labels(table="asset_cm_state")
+
 # -- effector_launch (launch-record admission/termination) -------------------
 # Unprefixed -- a deliberate departure from this module's own `projector_*`
 # convention, which every other counter here follows, so these names stay
