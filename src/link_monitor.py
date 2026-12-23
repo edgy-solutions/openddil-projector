@@ -62,9 +62,42 @@ KAFKA_BROKERS = os.getenv("KAFKA_BROKERS", "redpanda-edge:9092")
 LINK_HEARTBEAT_TOPIC = "link-heartbeat"
 
 
-def _env_float(env: Mapping[str, str], name: str) -> float | None:
+class LinkSettingError(ValueError):
+    """A link monitor setting that is set but not valid. The message names the
+    variable, the rule and what was wrong with the value."""
+
+
+def _setting(env: Mapping[str, str], name: str, rule: str, whole: bool, ok: Callable[[float], bool]):
+    """None when the variable is unset or empty; else the validated number.
+    A set value that is not a number, not whole where it must be, or outside
+    the rule raises LinkSettingError. There is no fallback to a default."""
     raw = env.get(name, "").strip()
-    return float(raw) if raw else None
+    if not raw:
+        return None
+    try:
+        val = int(raw) if whole else float(raw)
+    except ValueError:
+        kind = "not a whole number" if whole else "not a number"
+        raise LinkSettingError(f"{name} must be {rule}: got a value that is {kind}") from None
+    if val != val or val in (float("inf"), float("-inf")) or not ok(val):
+        raise LinkSettingError(f"{name} must be {rule}: got a value out of range")
+    return val
+
+
+def _positive(env: Mapping[str, str], name: str) -> float | None:
+    return _setting(env, name, "a number above 0", False, lambda v: v > 0)
+
+
+def _count(env: Mapping[str, str], name: str) -> int | None:
+    return _setting(env, name, "a whole number of 1 or more", True, lambda v: v >= 1)
+
+
+def _ratio(env: Mapping[str, str], name: str) -> float | None:
+    return _setting(env, name, "a number from 0 to 1", False, lambda v: 0 <= v <= 1)
+
+
+def _or(value, default):
+    return default if value is None else value
 
 
 def thresholds_from_env(env: Mapping[str, str] | None = None) -> tuple[Thresholds, bool]:
@@ -82,16 +115,16 @@ def thresholds_from_env(env: Mapping[str, str] | None = None) -> tuple[Threshold
     With nothing set, down_after is 15 s, as before. LINK_DOWN_AFTER_S, when
     set, replaces the derived down_after, and an unset fresh age follows it."""
     env = os.environ if env is None else env
-    fresh = _env_float(env, "LINK_FRESH_MAX_AGE_S")
+    fresh = _positive(env, "LINK_FRESH_MAX_AGE_S")
     th = Thresholds.from_periods(
-        heartbeat_period_s=_env_float(env, "LINK_HEARTBEAT_PERIOD_S") or 2.0,
-        relay_commit_period_s=_env_float(env, "LINK_RELAY_COMMIT_PERIOD_S") or 5.0,
+        heartbeat_period_s=_or(_positive(env, "LINK_HEARTBEAT_PERIOD_S"), 2.0),
+        relay_commit_period_s=_or(_positive(env, "LINK_RELAY_COMMIT_PERIOD_S"), 5.0),
         fresh_max_age_s=fresh,
-        restore_arrivals=int(env.get("LINK_RESTORE_ARRIVALS") or 3),
-        loss_ratio_max=_env_float(env, "LINK_LOSS_RATIO_MAX") or 0.05,
-        loss_window=int(env.get("LINK_LOSS_WINDOW") or 60),
+        restore_arrivals=_or(_count(env, "LINK_RESTORE_ARRIVALS"), 3),
+        loss_ratio_max=_or(_ratio(env, "LINK_LOSS_RATIO_MAX"), 0.05),
+        loss_window=_or(_count(env, "LINK_LOSS_WINDOW"), 60),
     )
-    override = _env_float(env, "LINK_DOWN_AFTER_S")
+    override = _positive(env, "LINK_DOWN_AFTER_S")
     if override is None:
         return th, False
     return replace(th, down_after_s=override, fresh_max_age_s=override if fresh is None else fresh), True

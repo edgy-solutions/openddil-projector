@@ -436,3 +436,50 @@ def test_stored_or_unreported_heartbeat_counts_nothing(monkeypatch, outcome):
     mon.ingest(_hb(seq=1, boot="A"), 1.0)
     assert total() == before
     assert len(mon.rows(2.0)) == 1
+
+
+# -- a setting of 0, or a bad value, is accepted or refused out loud --------------
+
+def test_loss_ratio_zero_is_kept_and_any_loss_degrades():
+    th, _ = lm.thresholds_from_env({"LINK_LOSS_RATIO_MAX": "0", "LINK_LOSS_WINDOW": "10"})
+    assert th.loss_ratio_max == 0.0
+    mon = _mon(thresholds=th)
+    t = 0.0
+    for seq in range(1, 13):
+        t = seq * 4.0
+        if seq != 6:                                      # one never delivered
+            mon.ingest(_hb(seq=seq, boot="b1"), t)
+    assert _row(mon, t)["loss_ratio"] > 0
+    assert _pair(mon, t) == ("degraded", "lossy")
+
+
+def test_loss_ratio_one_is_accepted():
+    th, _ = lm.thresholds_from_env({"LINK_LOSS_RATIO_MAX": "1"})
+    assert th.loss_ratio_max == 1.0
+
+
+@pytest.mark.parametrize("name", [
+    "LINK_HEARTBEAT_PERIOD_S", "LINK_RELAY_COMMIT_PERIOD_S", "LINK_FRESH_MAX_AGE_S",
+    "LINK_DOWN_AFTER_S", "LINK_RESTORE_ARRIVALS", "LINK_LOSS_WINDOW",
+])
+@pytest.mark.parametrize("bad", ["0", "abc", "-1", "nan"])
+def test_zero_or_non_number_is_refused_naming_the_variable(name, bad):
+    with pytest.raises(ValueError, match=name):
+        lm.thresholds_from_env({name: bad})
+
+
+@pytest.mark.parametrize("name", ["LINK_RESTORE_ARRIVALS", "LINK_LOSS_WINDOW"])
+def test_a_count_must_be_whole(name):
+    with pytest.raises(ValueError, match=name):
+        lm.thresholds_from_env({name: "2.5"})
+
+
+@pytest.mark.parametrize("bad", ["abc", "-0.1", "1.5", "nan"])
+def test_loss_ratio_outside_zero_to_one_is_refused(bad):
+    with pytest.raises(ValueError, match="LINK_LOSS_RATIO_MAX"):
+        lm.thresholds_from_env({"LINK_LOSS_RATIO_MAX": bad})
+
+
+def test_empty_variable_gives_the_default():
+    th, _ = lm.thresholds_from_env({"LINK_LOSS_WINDOW": "", "LINK_HEARTBEAT_PERIOD_S": "  "})
+    assert th.loss_window == 60 and th.heartbeat_period_s == 2.0
