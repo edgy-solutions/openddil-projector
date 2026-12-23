@@ -326,3 +326,40 @@ def test_the_liveness_write_refreshes_decided_at_beside_the_rest():
         "id", "updated_at", "last_heartbeat_at", "heartbeat_age_s", "bridge_lag",
         "last_heard_at", "backlog", "loss_ratio", "decided_at",
     }
+
+
+# -- a failed row write is counted ----------------------------------------------
+
+def test_failed_row_write_is_counted_and_the_loop_goes_on(monkeypatch, caplog):
+    from metrics import LINK_STATUS_WRITE_FAILURES as C
+    monkeypatch.setattr(lm, "UPSERT_INTERVAL_S", 0)
+    mon = lm.LinkState(["e1", "e2"], [], D, 0.0, wall_clock=_Wall(), traffic_hold_s=HOLD)
+    mon.ingest(_hb(link="e1"), 1.0)
+    mon.ingest(_hb(link="e2"), 1.0)
+
+    class Pool:
+        def __init__(self):
+            self.calls = 0
+
+        async def execute(self, write):
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError('column "secret-ish text" does not exist')
+            return 1
+
+    async def go():
+        pool = Pool()
+        task = asyncio.create_task(lm._upsert(mon, pool))
+        for _ in range(50):
+            await asyncio.sleep(0)
+            if pool.calls >= 2:
+                break
+        task.cancel()
+        return pool.calls
+
+    before = C._value.get()
+    with caplog.at_level("WARNING"):
+        calls = asyncio.run(go())
+    assert calls >= 2
+    assert C._value.get() == before + 1
+    assert "RuntimeError" in caplog.text and "secret-ish" not in caplog.text

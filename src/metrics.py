@@ -153,6 +153,13 @@ LINK_HEARTBEATS_REJECTED = Counter(
 )
 for _reason in ("malformed", "unexpected"):
     LINK_HEARTBEATS_REJECTED.labels(reason=_reason)
+# A link_status row write that raised (for example a missing column). The
+# monitor logs it and goes on, so this counter is how it shows. Present at 0
+# from startup (no labels).
+LINK_STATUS_WRITE_FAILURES = Counter(
+    "projector_link_status_write_failures_total",
+    "link_status row writes by the link monitor that raised",
+)
 
 # -- asset_element_state (change-only element rows) ---------------------------
 # No tier label: no metric in this module carries one (each projector instance

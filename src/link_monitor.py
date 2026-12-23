@@ -48,7 +48,7 @@ from openddil_link import GapTracker, Observation, Thresholds, decide
 
 from link_heartbeat import MalformedHeartbeat, decode_heartbeat
 from link_switch import link_monitor_enabled  # noqa: F401 - re-exported
-from metrics import LINK_HEARTBEATS_RECEIVED, LINK_HEARTBEATS_REJECTED
+from metrics import LINK_HEARTBEATS_RECEIVED, LINK_HEARTBEATS_REJECTED, LINK_STATUS_WRITE_FAILURES
 from persistence import PostgresPool, Write
 
 log = logging.getLogger("projector.link_monitor")
@@ -531,7 +531,8 @@ async def _upsert(state: LinkState, pool: PostgresPool) -> None:
             try:
                 result = await pool.execute(write)
             except Exception as exc:  # noqa: BLE001 - never let the monitor crash
-                log.warning("link_status write failed: %s", exc)
+                LINK_STATUS_WRITE_FAILURES.inc()
+                log.warning("link_status write failed: %s", type(exc).__name__)
                 continue
             if kind == "heartbeat" and result == 0:
                 planner.forget(built.row["id"])
