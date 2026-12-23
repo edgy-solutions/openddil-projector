@@ -21,6 +21,7 @@ import pytest
 import main
 from config import Mapping
 from handlers import asset_correlation, asset_declaration
+from metrics import DECLARATION_NOT_NEWER_DROPPED
 from persistence.postgres import PostgresPool
 
 DSN = os.environ.get("PROJECTOR_TEST_PG_DSN")
@@ -214,3 +215,24 @@ async def test_execute_reports_one_for_a_written_declaration_and_zero_for_a_drop
     assert await _exec(pool, _amended(2, "r2", "H2")) == 0      # newer then older
     assert await _exec(pool, _amended(3, "other", "HX")) == 0   # same-time amend
     assert await _exec(pool, _amended(3, "r3", "H3")) == 0      # exact replay
+
+
+def _dropped():
+    return DECLARATION_NOT_NEWER_DROPPED.labels(table="asset_declaration")._value.get()
+
+
+async def test_an_older_record_after_a_newer_one_is_counted_once_through_the_consumer(pool):
+    await _batch(pool, [_amended(3, "r3", "H3")])
+    before = _dropped()
+    await _batch(pool, [_amended(2, "r2", "H2")])
+    assert _dropped() == before + 1
+    assert await _both(pool) == ([(3, {"holder": ["H3"]}, "amend-dims", "r3")], [])
+
+
+async def test_a_retried_record_is_counted_as_a_drop_and_changes_nothing(pool):
+    rec = _amended(2, "r2", "H2")
+    await _batch(pool, [rec])
+    before_rows, before = await _both(pool), _dropped()
+    await _batch(pool, [rec])
+    assert _dropped() == before + 1
+    assert await _both(pool) == before_rows == ([(2, {"holder": ["H2"]}, "amend-dims", "r2")], [])
