@@ -48,7 +48,12 @@ from openddil_link import GapTracker, Observation, Thresholds, decide
 
 from link_heartbeat import MalformedHeartbeat, decode_heartbeat
 from link_switch import link_monitor_enabled  # noqa: F401 - re-exported
-from metrics import LINK_HEARTBEATS_RECEIVED, LINK_HEARTBEATS_REJECTED, LINK_STATUS_WRITE_FAILURES
+from metrics import (
+    LINK_HEARTBEATS_NOT_COUNTED,
+    LINK_HEARTBEATS_RECEIVED,
+    LINK_HEARTBEATS_REJECTED,
+    LINK_STATUS_WRITE_FAILURES,
+)
 from persistence import PostgresPool, Write
 
 log = logging.getLogger("projector.link_monitor")
@@ -371,7 +376,10 @@ class LinkState:
         tracker.on_arrival(now_mono, age_s)
         self._last[hb.link_id] = LastSeen(now_mono, hb.emitted_at, hb.traffic, hb.bridge_lag, self._wall_clock())
         self._observe_band(hb.link_id, hb.traffic, now_mono)
-        self._gaps[hb.link_id].observe(hb.seq, hb.boot_id, hb.bridge_lag, now_mono)
+        outcome = self._gaps[hb.link_id].observe(hb.seq, hb.boot_id, hb.bridge_lag, now_mono)
+        # An older library returns None: nothing to count.
+        if outcome is not None and outcome != "stored":
+            LINK_HEARTBEATS_NOT_COUNTED.labels(link_id=hb.link_id, reason=str(outcome)).inc()
         self._observe_backlog(hb.link_id, hb.bridge_lag, now_mono)
 
     def _observe_backlog(self, link_id: str, lag: int, now_mono: float) -> None:

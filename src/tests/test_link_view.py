@@ -408,3 +408,31 @@ def test_huge_seq_gap_finishes_quickly_and_gives_the_librarys_loss_ratio():
         assert row["loss_ratio"] is None
     else:
         assert row["loss_ratio"] == pytest.approx(want)
+
+
+# -- heartbeats the gap rule does not count -------------------------------------
+
+@pytest.mark.parametrize("outcome", ["duplicate", "older_sender", "outside_window", "unsequenced"])
+def test_skipped_heartbeat_is_counted_by_reason(monkeypatch, outcome):
+    from metrics import LINK_HEARTBEATS_NOT_COUNTED as C
+    mon = _mon()
+    monkeypatch.setattr(mon._gaps["e1"], "observe", lambda *a: outcome)
+    before = C.labels(link_id="e1", reason=outcome)._value.get()
+    mon.ingest(_hb(seq=1, boot="A"), 1.0)
+    mon.ingest(_hb(seq=1, boot="A"), 2.0)
+    assert C.labels(link_id="e1", reason=outcome)._value.get() == before + 2
+
+
+@pytest.mark.parametrize("outcome", ["stored", None])
+def test_stored_or_unreported_heartbeat_counts_nothing(monkeypatch, outcome):
+    from metrics import LINK_HEARTBEATS_NOT_COUNTED as C
+    mon = _mon()
+    monkeypatch.setattr(mon._gaps["e1"], "observe", lambda *a: outcome)
+
+    def total():
+        return sum(s.value for m in C.collect() for s in m.samples if s.name.endswith("_total"))
+
+    before = total()
+    mon.ingest(_hb(seq=1, boot="A"), 1.0)
+    assert total() == before
+    assert len(mon.rows(2.0)) == 1

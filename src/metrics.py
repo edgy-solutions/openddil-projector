@@ -153,6 +153,15 @@ LINK_HEARTBEATS_REJECTED = Counter(
 )
 for _reason in ("malformed", "unexpected"):
     LINK_HEARTBEATS_REJECTED.labels(reason=_reason)
+# A heartbeat the gap rule did not count, by link and reason: duplicate,
+# older_sender, unsequenced or outside_window. The link ids come from
+# LINK_EXPECTED_IDS, so (like the received counter) a series appears with the
+# first such heartbeat.
+LINK_HEARTBEATS_NOT_COUNTED = Counter(
+    "projector_link_heartbeats_not_counted_total",
+    "Link heartbeats the loss tally did not count, by link and reason",
+    ["link_id", "reason"],
+)
 # A link_status row write that raised (for example a missing column). The
 # monitor logs it and goes on, so this counter is how it shows. Present at 0
 # from startup (no labels).
