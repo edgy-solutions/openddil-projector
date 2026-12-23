@@ -55,6 +55,7 @@ from metrics import (
     POSTGRES_ERRORS,
     REMOVAL_UNKNOWN_ASSET_DROPPED,
     ROWS_PRUNED,
+    STALE_WRITE_DROPPED,
     TOPIC_LAG,
     UPSERTS,
     start_metrics_server,
@@ -225,6 +226,12 @@ class ConsumerWorker:
             # written.
             log.info("removal for unknown asset %s dropped", key)
             REMOVAL_UNKNOWN_ASSET_DROPPED.labels(table=write.table).inc()
+            return
+        if write.guard is not None and rows_affected == 0:
+            # A guarded upsert the guard declined: the stored row is newer,
+            # or the record has no value for the guard column. Not a write.
+            log.info("stale write to %s for %s dropped by guard", write.table, key)
+            STALE_WRITE_DROPPED.labels(table=write.table).inc()
             return
         if rows_affected in ("no_label_record", "label_record_unlabelled"):
             # A record-labelled row this tier cannot label: refused, counted,

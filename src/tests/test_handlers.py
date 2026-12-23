@@ -89,6 +89,12 @@ def test_cm_state_maps_json_shape_with_integer_enums():
             "manual_discrepancies"} <= write.jsonb_columns
 
 
+def test_cm_state_upsert_is_guarded_on_as_of():
+    write = get_handler("cm_state")("A1", {"asset_id": "A1", "as_of_ns": 5})
+    assert write.guard == ("as_of",)
+    assert "as_of" in write.row
+
+
 def test_cm_state_already_string_enum_passes_through():
     # Defensive: if a producer ever emits string enums, don't double-map.
     decoded = {"asset_id": "A1", "lifecycle": "LIFECYCLE_STALE",

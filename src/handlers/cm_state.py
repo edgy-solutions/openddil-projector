@@ -12,7 +12,8 @@ handler normalises here:
   * `manual_discrepancies` is present alongside `discrepancies` (ADR-0009
     keeps them separate); both are stored
 
-Compacted topic, keyed by asset_id -> UPSERT. Nested lists are stored as
+Compacted topic, keyed by asset_id -> UPSERT guarded on as_of (a record
+with an older as_of does not replace a newer row). Nested lists are stored as
 JSONB blobs verbatim.
 """
 from __future__ import annotations
@@ -104,6 +105,14 @@ def handle(key: str, decoded: dict[str, Any]) -> Write | None:
         mode="upsert",
         key_columns=["asset_id"],
         row=row,
+        # Ordered by the record's as_of (cm-service's analysis time, which
+        # rises per asset), not by receive time: a late or replayed older
+        # record must not overwrite a newer row. An equal as_of rewrites. A
+        # record with no as_of applies only while the stored as_of is also
+        # NULL, because NULL <= x is not true in SQL, so it never replaces a
+        # dated row. Each such drop is counted in
+        # projector_stale_write_dropped_total{table="asset_cm_state"}.
+        guard=("as_of",),
         jsonb_columns={
             "installed",
             "mod_status",
