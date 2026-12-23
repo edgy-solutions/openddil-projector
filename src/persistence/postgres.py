@@ -620,6 +620,14 @@ class PostgresPool:
 
         return await self._retrying("fetch_label_policy_id", op)
 
+    async def table_exists(self, name: str) -> bool:
+        """True when a table (or other relation) of this name is visible on
+        the connection's search path."""
+        async def op(conn: Any) -> bool:
+            return await conn.fetchval("SELECT to_regclass($1)", name) is not None
+
+        return await self._retrying("table_exists", op)
+
     async def insert_failure_episode(self, row: dict[str, Any]) -> str:
         """First write wins. Returns "inserted", "duplicate" (a row with this
         key and the same body_sha256 exists) or "conflict" (same key, other

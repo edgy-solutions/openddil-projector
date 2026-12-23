@@ -469,6 +469,28 @@ def start_monitor_tasks(pool: PostgresPool) -> list[asyncio.Task]:
     return tasks
 
 
+async def check_declaration_history_table(config: Config, pool: Any) -> None:
+    """Refuse to start when declaration history is on but its table is absent.
+
+    With PROJECTOR_DECLARATION_DIMS=1 every declaration write names the
+    history table in the same statement; without the table each write fails,
+    is logged and skipped, and every declaration would be dropped. Gate off or
+    the handler unmapped: no query is made.
+    """
+    if not asset_declaration.DECLARATION_DIMS:
+        return
+    if not any(mp.handler == "asset_declaration" for mp in config.mappings):
+        return
+    table = asset_declaration.HISTORY_TABLE
+    if await pool.table_exists(table):
+        return
+    log.error(
+        "table %s does not exist but PROJECTOR_DECLARATION_DIMS=1 needs it: "
+        "apply the schema migration that creates it, or unset "
+        "PROJECTOR_DECLARATION_DIMS", table)
+    sys.exit(1)
+
+
 async def main() -> None:
     config: Config = load_config()
     if not config.mappings:
@@ -507,6 +529,7 @@ async def main() -> None:
         retry_max_seconds=config.settings.postgres_retry_max_seconds,
     )
     await pool.connect()
+    await check_declaration_history_table(config, pool)
 
     # effector_declared_load has no streaming producer —
     # it is operator-supplied fixture/overlay data, loaded wholesale at
