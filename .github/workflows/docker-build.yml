@@ -47,6 +47,19 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # Whether this run pushes an image, worked out once: the build step and
+      # the scan below both read it. A pull request from a fork does not push.
+      - name: Decide whether this run pushes an image
+        id: pushed
+        env:
+          FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+        run: |
+          if [ "$FORK_PR" = "true" ]; then
+            echo "pushed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "pushed=true" >> "$GITHUB_OUTPUT"
+          fi
+
       # :sha-<7> always, :pr-<N> on a pull request, :<tag> on a v* tag;
       # :latest only from master.
       - name: Compute image tags
@@ -74,10 +87,10 @@ jobs:
         with:
           context: .
           file: ./Dockerfile
-          push: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+          push: ${{ steps.pushed.outputs.pushed }}
           # Only when nothing is pushed (a fork pull request): load the image
           # into the runner so it can be scanned.
-          load: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+          load: ${{ steps.pushed.outputs.pushed != 'true' }}
           tags: ${{ steps.tags.outputs.tags }}
 
       # The pushed digest when the image was pushed, else the image loaded
@@ -85,7 +98,7 @@ jobs:
       - name: Resolve image to scan
         id: scan
         env:
-          PUSHED: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+          PUSHED: ${{ steps.pushed.outputs.pushed }}
           DIGEST: ${{ steps.build.outputs.digest }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
@@ -104,6 +117,14 @@ jobs:
           output-file: sbom-projector.cdx.json
           upload-artifact: false
           upload-release-assets: false
+
+      - name: Check SBOM (projector) is valid CycloneDX
+        run: |
+          f=sbom-projector.cdx.json
+          if [ ! -s "$f" ] || ! jq -e '.bomFormat == "CycloneDX" and (.components | type == "array" and length > 0)' "$f" > /dev/null; then
+            echo "::error::$f is empty, not JSON, not CycloneDX, or has no components"
+            exit 1
+          fi
 
       - name: Upload SBOM (projector)
         uses: actions/upload-artifact@v4
