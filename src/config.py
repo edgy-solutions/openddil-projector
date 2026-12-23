@@ -5,6 +5,7 @@ This module loads it into typed objects and is re-invoked on SIGHUP.
 """
 from __future__ import annotations
 
+import logging
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -97,6 +98,28 @@ class Config:
         return {m.topic: m for m in self.mappings}
 
 
+log = logging.getLogger("projector.config")
+
+# Gate values already reported, so a config reload does not repeat the line.
+_gate_warned: set[tuple[str, str]] = set()
+
+
+def _gate_open(gate: str) -> bool:
+    """True when the env var `gate` is exactly "1". A value that is set but
+    is not "1" leaves the mapping off and logs one WARNING (naming the
+    variable and the accepted value, and at most 40 characters of the
+    value), so a deployment that thinks it is on can see that it is not."""
+    value = os.getenv(gate, "")
+    if value == "1":
+        return True
+    if value != "" and (gate, value) not in _gate_warned:
+        _gate_warned.add((gate, value))
+        log.warning("%s is set to %r, which is not recognised; the only "
+                    "accepted value is '1', so the mapping stays off",
+                    gate, value[:40])
+    return False
+
+
 def _config_path() -> Path:
     return Path(os.getenv("PROJECTOR_CONFIG", DEFAULT_CONFIG_PATH))
 
@@ -158,7 +181,7 @@ def load_config(path: Path | None = None) -> Config:
         # Without "1" there it is not loaded, so nothing subscribes to a topic
         # the deployment has not created. The checks above still apply.
         gate = entry.get("enabled_by_env")
-        if gate is not None and os.getenv(gate, "") != "1":
+        if gate is not None and not _gate_open(gate):
             continue
         mappings.append(
             Mapping(
