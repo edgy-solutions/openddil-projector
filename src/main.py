@@ -51,6 +51,7 @@ from handlers.base import refuse_row
 from metrics import (
     BAND_ROWS_REFUSED,
     DECODE_ERRORS,
+    LINK_MONITOR_SETTING_REFUSED,
     MESSAGES_CONSUMED,
     POSTGRES_ERRORS,
     REMOVAL_UNKNOWN_ASSET_DROPPED,
@@ -458,6 +459,24 @@ def _load_link_monitor_loop():
             type(exc).__name__, exc.name,
         )
         raise SystemExit(1) from None
+    except ValueError as exc:
+        # link_monitor reads its settings at import. LinkSettingError cannot be
+        # imported here, so tell it apart by class name. Its message names the
+        # variable and the rule, never the value; any other ValueError's
+        # message would echo the value, so it is left out.
+        if type(exc).__name__ == "LinkSettingError":
+            detail = str(exc)
+        else:
+            detail = ("a link monitor setting is not a number "
+                      "(LINK_STATUS_HEARTBEAT_S, LINK_TRAFFIC_HOLD_S)")
+        LINK_MONITOR_SETTING_REFUSED.set(1)
+        log.critical(
+            "LINK_MONITOR_ENABLED is true but a link monitor setting was refused: "
+            "%s; the link monitor is not started and no link_status row will be "
+            "written; the rest of the projector runs; fix the setting and restart",
+            detail,
+        )
+        return None
     return link_monitor_loop
 
 
@@ -469,7 +488,9 @@ def start_monitor_tasks(pool: PostgresPool) -> list[asyncio.Task]:
     if os.getenv("BUFFER_MONITOR_ENABLED", "true").lower() == "true":
         tasks.append(asyncio.create_task(edge_buffer_loop(pool)))
     if link_monitor_enabled():
-        tasks.append(asyncio.create_task(_load_link_monitor_loop()(pool)))
+        loop_fn = _load_link_monitor_loop()
+        if loop_fn is not None:
+            tasks.append(asyncio.create_task(loop_fn(pool)))
     return tasks
 
 

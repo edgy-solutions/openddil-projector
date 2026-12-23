@@ -169,6 +169,13 @@ LINK_STATUS_WRITE_FAILURES = Counter(
     "projector_link_status_write_failures_total",
     "link_status row writes by the link monitor that raised",
 )
+# 1 when LINK_MONITOR_ENABLED is true and the link monitor was not started
+# because one of its settings was refused, else 0. Present at 0 from startup.
+LINK_MONITOR_SETTING_REFUSED = Gauge(
+    "projector_link_monitor_setting_refused",
+    "1 when the link monitor's switch is on and a setting was refused, so it did not start",
+)
+LINK_MONITOR_SETTING_REFUSED.set(0)
 
 # -- asset_element_state (change-only element rows) ---------------------------
 # No tier label: no metric in this module carries one (each projector instance
