@@ -10,6 +10,14 @@ on:
 permissions:
   contents: read
 
+# Is this repository's source tree expected to list components (packages,
+# pinned actions)?
+#   "true":  a source SBOM with no components fails the job.
+#   "false": the source SBOM must still be valid CycloneDX; no components passes.
+# The image SBOMs made by the build workflows always expect components.
+env:
+  SBOM_EXPECT_COMPONENTS: "true"
+
 jobs:
   sbom-source:
     runs-on: ubuntu-latest
@@ -29,10 +37,27 @@ jobs:
       - name: Check source SBOM is valid CycloneDX
         run: |
           f=sbom-source.cdx.json
-          if [ ! -s "$f" ] || ! jq -e '.bomFormat == "CycloneDX" and (.components | type == "array" and length > 0)' "$f" > /dev/null; then
-            echo "::error::$f is empty, not JSON, not CycloneDX, or has no components"
+          if [ ! -s "$f" ] || ! jq -e '.bomFormat == "CycloneDX" and ((if has("components") then .components else [] end) | type == "array")' "$f" > /dev/null; then
+            echo "::error::$f is empty, not JSON, not CycloneDX, or its components entry is not a list"
             exit 1
           fi
+          # The scanner leaves the components entry out when it finds nothing.
+          n=$(jq 'if has("components") then (.components | length) else 0 end' "$f")
+          echo "$f: $n components (SBOM_EXPECT_COMPONENTS=$SBOM_EXPECT_COMPONENTS)"
+          case "$SBOM_EXPECT_COMPONENTS" in
+            true)
+              if [ "$n" -eq 0 ]; then
+                echo "::error::$f has no components, and this repository expects some"
+                exit 1
+              fi
+              ;;
+            false)
+              ;;
+            *)
+              echo "::error::SBOM_EXPECT_COMPONENTS must be true or false"
+              exit 1
+              ;;
+          esac
 
       - name: Upload source SBOM
         uses: actions/upload-artifact@v4
