@@ -453,9 +453,9 @@ def _load_link_monitor_loop():
     except ImportError as exc:
         log.critical(
             "LINK_MONITOR_ENABLED is true but the package openddil_link cannot be "
-            "imported (%s); mount the contracts library at /contracts-lib and put it "
-            "on PYTHONPATH, or unset LINK_MONITOR_ENABLED",
-            type(exc).__name__,
+            "imported (%s, module %s); mount the contracts library at /contracts-lib "
+            "and put it on PYTHONPATH, or unset LINK_MONITOR_ENABLED",
+            type(exc).__name__, exc.name,
         )
         raise SystemExit(1) from None
     return link_monitor_loop
