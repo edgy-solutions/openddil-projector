@@ -46,7 +46,7 @@ from handlers.asset_element_telemetry import (
     ElementStateConfigError,
     configure as configure_element_state,
 )
-from link_monitor import link_monitor_enabled, link_monitor_loop
+from link_switch import link_monitor_enabled
 from handlers.base import refuse_row
 from metrics import (
     BAND_ROWS_REFUSED,
@@ -444,6 +444,23 @@ async def lag_loop(workers: list[ConsumerWorker]) -> None:
             await loop.run_in_executor(None, w.update_lag_gauge)
 
 
+def _load_link_monitor_loop():
+    """Import the link monitor only when its switch is on. It needs the
+    `openddil_link` package (the contracts library, mounted at /contracts-lib);
+    without it, stop with one clear line instead of a bare traceback."""
+    try:
+        from link_monitor import link_monitor_loop
+    except ImportError as exc:
+        log.critical(
+            "LINK_MONITOR_ENABLED is true but the package openddil_link cannot be "
+            "imported (%s); mount the contracts library at /contracts-lib and put it "
+            "on PYTHONPATH, or unset LINK_MONITOR_ENABLED",
+            type(exc).__name__,
+        )
+        raise SystemExit(1) from None
+    return link_monitor_loop
+
+
 def start_monitor_tasks(pool: PostgresPool) -> list[asyncio.Task]:
     """The two env-gated monitors: the edge buffer monitor (which also hosts
     the link heartbeat, gated by LINK_HEARTBEAT_ENABLED) and the link
@@ -452,7 +469,7 @@ def start_monitor_tasks(pool: PostgresPool) -> list[asyncio.Task]:
     if os.getenv("BUFFER_MONITOR_ENABLED", "true").lower() == "true":
         tasks.append(asyncio.create_task(edge_buffer_loop(pool)))
     if link_monitor_enabled():
-        tasks.append(asyncio.create_task(link_monitor_loop(pool)))
+        tasks.append(asyncio.create_task(_load_link_monitor_loop()(pool)))
     return tasks
 
 

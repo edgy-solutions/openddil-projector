@@ -47,6 +47,7 @@ from confluent_kafka import OFFSET_END, Consumer, TopicPartition
 from openddil_link import GapTracker, Observation, Thresholds, decide
 
 from link_heartbeat import MalformedHeartbeat, decode_heartbeat
+from link_switch import link_monitor_enabled  # noqa: F401 - re-exported
 from metrics import LINK_HEARTBEATS_RECEIVED, LINK_HEARTBEATS_REJECTED
 from persistence import PostgresPool, Write
 
@@ -116,10 +117,6 @@ def parent_id_from_env(env: Mapping[str, str] | None = None) -> str | None:
     None when neither is set."""
     env = os.environ if env is None else env
     return env.get("LINK_PARENT_ID") or env.get("OPENDDIL_REGION_ID") or None
-
-
-def link_monitor_enabled() -> bool:
-    return os.getenv("LINK_MONITOR_ENABLED", "false").lower() == "true"
 
 
 class LinkTracker:

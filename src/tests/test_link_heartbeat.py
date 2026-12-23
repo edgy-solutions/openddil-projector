@@ -360,7 +360,7 @@ def test_main_starts_neither_when_flags_off(monkeypatch):
         started.append(1)
 
     monkeypatch.setattr(main, "edge_buffer_loop", fake)
-    monkeypatch.setattr(main, "link_monitor_loop", fake)
+    monkeypatch.setattr(main, "_load_link_monitor_loop", lambda: fake)
     monkeypatch.setenv("BUFFER_MONITOR_ENABLED", "false")
     monkeypatch.delenv("LINK_MONITOR_ENABLED", raising=False)
 
