@@ -97,3 +97,58 @@ def test_retirement_row_overwrites_its_live_row(handler):
     assert live.row["releasability_class"] == gone.row["releasability_class"]
     assert live.row["region_id"] == gone.row["region_id"]
     assert gone.row["label"] == live.row["label"]
+
+
+@pytest.mark.parametrize("handler", HANDLERS)
+@pytest.mark.parametrize("key,reason", [
+    ("refused:dimension_missing", "rollup_label_refused"),
+    ("lk1:abc", "rollup_label_not_lk2"),
+])
+def test_refused_and_non_lk2_rows_are_counted_once_per_row(handler, key, reason):
+    # Not also under label_from: the key is judged before label_from runs.
+    for n in (1, 2):
+        assert _write(handler, _decoded(_label(key))) is None
+        assert base.refused_rows() == {f"{handler}:{reason}": n}
+    assert not any(k.startswith("label_from:") for k in base.refused_rows())
+
+
+@pytest.mark.parametrize("handler", HANDLERS)
+@pytest.mark.parametrize("label", [
+    {"key": "", "body": "e30="},
+    {"body": "e30="},
+    {"key": None, "body": "e30="},
+    {"key": 7, "body": "e30="},
+])
+def test_label_without_a_usable_key_falls_back_to_nation_mode(handler, label):
+    w = _write(handler, _decoded(label, releasable_to=("USA", "ATL")))
+    assert w.row["releasability_class"] == "ATL,USA"
+    assert "label_key" not in w.row and "label" not in w.row
+    assert base.refused_rows() == {}
+
+
+@pytest.mark.parametrize("handler", HANDLERS)
+@pytest.mark.parametrize("label", ["lk2:aaa", ["lk2:aaa"], 5, True])
+def test_non_dict_label_falls_back_to_nation_mode(handler, label):
+    w = _write(handler, _decoded(label, releasable_to=("USA", "ATL")))
+    assert w.row["releasability_class"] == "ATL,USA"
+    assert "label_key" not in w.row and "label" not in w.row
+    assert base.refused_rows() == {}
+
+
+@pytest.mark.parametrize("handler", HANDLERS)
+def test_retirement_under_a_policy_change_label_still_overwrites(handler):
+    # The retirement carries the OLD policy's label (older version, different
+    # body) under the same key; the projector does not compare policies, so
+    # the row lands on its live row and carries the old label as sent.
+    live = _write(handler, _decoded(_label("lk2:aaa"), nominal=5, asset_count=5))
+    old = {"v": 1, "nation": {"rollup": True, "release": ["BDR"]}}
+    retire = _label("lk2:aaa", old)
+    retire["policy"] = "urn:oid:1.3.6.1.4.1.32473.1"
+    retire["v"] = 1
+    gone = _write(handler, _decoded(retire, nominal=0, asset_count=0))
+    assert gone.key_columns == live.key_columns
+    assert gone.row["region_id"] == live.row["region_id"]
+    assert gone.row["releasability_class"] == live.row["releasability_class"]
+    assert gone.row["label_key"] == "lk2:aaa"
+    assert gone.row["label"] == old
+    assert base.refused_rows() == {}
