@@ -64,5 +64,6 @@ def test_non_numeric_setting_is_named_but_not_echoed():
     assert r.returncode == 0, r.stderr[-800:]
     out = r.stdout + r.stderr
     assert "LINK_STATUS_HEARTBEAT_S" in out
+    assert "a number of 0 or more" in out
     assert "abcxyz" not in out
     assert "Traceback" not in out

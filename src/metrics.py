@@ -169,6 +169,24 @@ LINK_STATUS_WRITE_FAILURES = Counter(
     "projector_link_status_write_failures_total",
     "link_status row writes by the link monitor that raised",
 )
+# A link_status write pass that raised outside the write itself (building the
+# rows or planning a write). The monitor logs it and starts the next pass.
+# Present at 0 from startup (no labels).
+LINK_STATUS_PASS_FAILURES = Counter(
+    "projector_link_status_pass_failures_total",
+    "link_status write passes by the link monitor that raised outside the write",
+)
+# What the link monitor's consumer dropped or failed on. kind: message (a
+# consumer error message), ingest (an exception while taking one heartbeat) or
+# consumer (an exception in the consume loop, such as opening the consumer).
+# Present at 0 from startup, as above.
+LINK_HEARTBEAT_CONSUME_ERRORS = Counter(
+    "projector_link_heartbeat_consume_errors_total",
+    "Link heartbeat consume failures in the link monitor, by kind",
+    ["kind"],
+)
+for _kind in ("message", "ingest", "consumer"):
+    LINK_HEARTBEAT_CONSUME_ERRORS.labels(kind=_kind)
 # 1 when LINK_MONITOR_ENABLED is true and the link monitor was not started
 # because one of its settings was refused, else 0. Present at 0 from startup.
 LINK_MONITOR_SETTING_REFUSED = Gauge(

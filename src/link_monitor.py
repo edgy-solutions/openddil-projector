@@ -52,6 +52,8 @@ from metrics import (
     LINK_HEARTBEATS_NOT_COUNTED,
     LINK_HEARTBEATS_RECEIVED,
     LINK_HEARTBEATS_REJECTED,
+    LINK_HEARTBEAT_CONSUME_ERRORS,
+    LINK_STATUS_PASS_FAILURES,
     LINK_STATUS_WRITE_FAILURES,
 )
 from persistence import PostgresPool, Write
@@ -86,6 +88,10 @@ def _setting(env: Mapping[str, str], name: str, rule: str, whole: bool, ok: Call
 
 def _positive(env: Mapping[str, str], name: str) -> float | None:
     return _setting(env, name, "a number above 0", False, lambda v: v > 0)
+
+
+def _non_negative(env: Mapping[str, str], name: str) -> float | None:
+    return _setting(env, name, "a number of 0 or more", False, lambda v: v >= 0)
 
 
 def _count(env: Mapping[str, str], name: str) -> int | None:
@@ -138,10 +144,10 @@ LINK_RESTORE_ARRIVALS = THRESHOLDS.restore_arrivals
 LINK_FRESH_MAX_AGE_S = THRESHOLDS.fresh_max_age_s
 UPSERT_INTERVAL_S = 2.0
 # An unchanged link row is rewritten (liveness columns only) this often.
-LINK_STATUS_HEARTBEAT_S = float(os.getenv("LINK_STATUS_HEARTBEAT_S", "30"))
+LINK_STATUS_HEARTBEAT_S = _or(_non_negative(os.environ, "LINK_STATUS_HEARTBEAT_S"), 30.0)
 # A traffic band change reaches the row only after the new band has been
 # reported continuously for this long.
-LINK_TRAFFIC_HOLD_S = float(os.getenv("LINK_TRAFFIC_HOLD_S", "10"))
+LINK_TRAFFIC_HOLD_S = _or(_non_negative(os.environ, "LINK_TRAFFIC_HOLD_S"), 10.0)
 
 
 def _csv(name: str) -> list[str]:
@@ -541,6 +547,21 @@ def _open_consumer() -> Consumer:
     return consumer
 
 
+def _handle_message(state: LinkState, msg, now_mono: float) -> None:
+    """One polled message: a consumer error message is counted and skipped;
+    an exception from ingest is counted, logged by class name only, and the
+    next message is read."""
+    if msg.error():
+        LINK_HEARTBEAT_CONSUME_ERRORS.labels(kind="message").inc()
+        log.warning("link-heartbeat consume error: %s", msg.error())
+        return
+    try:
+        state.ingest(msg.value() or b"", now_mono)
+    except Exception as exc:  # noqa: BLE001 - one bad message must not stop the consumer
+        LINK_HEARTBEAT_CONSUME_ERRORS.labels(kind="ingest").inc()
+        log.warning("link-heartbeat ingest failed: %s", type(exc).__name__)
+
+
 async def _consume(state: LinkState) -> None:
     loop = asyncio.get_running_loop()
     consumer = None
@@ -551,25 +572,23 @@ async def _consume(state: LinkState) -> None:
             msg = await loop.run_in_executor(None, consumer.poll, 0.5)
             if msg is None:
                 continue
-            if msg.error():
-                log.warning("link-heartbeat consume error: %s", msg.error())
-                continue
-            state.ingest(msg.value() or b"", loop.time())
+            _handle_message(state, msg, loop.time())
         except asyncio.CancelledError:
             if consumer is not None:
                 consumer.close()
             raise
         except Exception as exc:  # noqa: BLE001 - keep trying; rows go stale meanwhile
+            LINK_HEARTBEAT_CONSUME_ERRORS.labels(kind="consumer").inc()
             log.warning("link-heartbeat consumer: %s", exc)
             await asyncio.sleep(2)
 
 
-async def _upsert(state: LinkState, pool: PostgresPool) -> None:
-    loop = asyncio.get_running_loop()
-    planner = LinkWritePlanner(LINK_STATUS_HEARTBEAT_S)
-    while True:
-        await asyncio.sleep(UPSERT_INTERVAL_S)
-        now = loop.time()
+async def _upsert_pass(state: LinkState, planner: LinkWritePlanner, pool: PostgresPool, now: float) -> None:
+    """One write pass. A write that raises is counted as a write failure and
+    the pass goes on; any other exception (rows, plan, record) is counted as a
+    pass failure and logged by class name only, so the loop reaches the next
+    pass."""
+    try:
         for built in state.rows(now):
             planned = planner.plan(built, now)
             if planned is None:
@@ -585,6 +604,17 @@ async def _upsert(state: LinkState, pool: PostgresPool) -> None:
                 planner.forget(built.row["id"])
             else:
                 planner.record(built, kind, now)
+    except Exception as exc:  # noqa: BLE001 - one bad pass must not end the writer
+        LINK_STATUS_PASS_FAILURES.inc()
+        log.warning("link_status pass failed: %s", type(exc).__name__)
+
+
+async def _upsert(state: LinkState, pool: PostgresPool) -> None:
+    loop = asyncio.get_running_loop()
+    planner = LinkWritePlanner(LINK_STATUS_HEARTBEAT_S)
+    while True:
+        await asyncio.sleep(UPSERT_INTERVAL_S)
+        await _upsert_pass(state, planner, pool, loop.time())
 
 
 async def link_monitor_loop(pool: PostgresPool) -> None:

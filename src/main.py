@@ -460,15 +460,14 @@ def _load_link_monitor_loop():
         )
         raise SystemExit(1) from None
     except ValueError as exc:
-        # link_monitor reads its settings at import. LinkSettingError cannot be
-        # imported here, so tell it apart by class name. Its message names the
-        # variable and the rule, never the value; any other ValueError's
-        # message would echo the value, so it is left out.
-        if type(exc).__name__ == "LinkSettingError":
-            detail = str(exc)
-        else:
-            detail = ("a link monitor setting is not a number "
-                      "(LINK_STATUS_HEARTBEAT_S, LINK_TRAFFIC_HOLD_S)")
+        # link_monitor reads its settings at import and refuses each one with
+        # LinkSettingError, whose message names the variable and the rule and
+        # never the value. LinkSettingError cannot be imported here, so tell it
+        # apart by class name. Any other ValueError is not a setting refusal:
+        # it propagates like any other unexpected import error.
+        if type(exc).__name__ != "LinkSettingError":
+            raise
+        detail = str(exc)
         LINK_MONITOR_SETTING_REFUSED.set(1)
         log.critical(
             "LINK_MONITOR_ENABLED is true but a link monitor setting was refused: "
