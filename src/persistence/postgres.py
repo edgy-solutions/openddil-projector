@@ -628,6 +628,17 @@ class PostgresPool:
 
         return await self._retrying("table_exists", op)
 
+    async def column_exists(self, table: str, column: str) -> bool:
+        """True when the table (visible on the connection's search path) has
+        a column of this name. Names are bound as parameters."""
+        async def op(conn: Any) -> bool:
+            return await conn.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM pg_attribute "
+                "WHERE attrelid = to_regclass($1) AND attname = $2 "
+                "AND attnum > 0 AND NOT attisdropped)", table, column)
+
+        return await self._retrying("column_exists", op)
+
     async def insert_failure_episode(self, row: dict[str, Any]) -> str:
         """First write wins. Returns "inserted", "duplicate" (a row with this
         key and the same body_sha256 exists) or "conflict" (same key, other

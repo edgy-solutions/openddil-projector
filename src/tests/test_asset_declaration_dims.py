@@ -84,3 +84,56 @@ def test_gate_defaults_off_when_env_unset():
     assert asset_declaration.DECLARATION_DIMS is False
     w = asset_declaration.handle("asset-1", _decl(dims={"holder": ["H1"]}))
     assert set(w.row) == BASE_KEYS
+
+
+def _bad_authority_count():
+    return refused_rows().get("asset_declaration:bad_authority", 0)
+
+
+@pytest.mark.parametrize("source", ["declare", "expect-confirm", "amend-dims"])
+def test_authority_accepted_on_every_source(gate_on, source):
+    auth = {"level": "holder", "data_rights_holder": "central"}
+    w = asset_declaration.handle(
+        "asset-1", _decl(source=source, reason="r", authority=auth))
+    assert w.row["authority"] == auth
+    assert "authority" in w.jsonb_columns
+
+
+@pytest.mark.parametrize("absent", [{}, None, "missing"])
+def test_authority_absent_null_or_empty_is_none(gate_on, absent):
+    rec = _decl() if absent == "missing" else _decl(authority=absent)
+    w = asset_declaration.handle("asset-1", rec)
+    assert "authority" in w.row and w.row["authority"] is None
+
+
+@pytest.mark.parametrize("bad", [
+    ["holder"], "holder", 5, {"level": "other"}, {"": "holder"},
+    {"level": 5}, {5: "holder"}, {"level": ["holder"]}, {"level": None},
+    {"level": "Holder"}, {" ": "central"},
+])
+def test_authority_bad_shapes_refused(gate_on, bad):
+    before = _bad_authority_count()
+    assert asset_declaration.handle("asset-1", _decl(authority=bad)) is None
+    assert _bad_authority_count() == before + 1
+
+
+def test_authority_refusal_log_holds_no_value(gate_on, caplog):
+    import logging
+    from handlers import base
+    base._refuse_last_warn.clear()
+    with caplog.at_level(logging.WARNING):
+        assert asset_declaration.handle(
+            "asset-1", _decl(authority={"secretkey": "SECRETVALUE"})) is None
+        assert asset_declaration.handle(
+            "asset-1", _decl(authority="SECRETSTRING")) is None
+    text = " ".join(r.getMessage() for r in caplog.records)
+    assert "bad_authority" in text and "authority" in text
+    assert "SECRET" not in text and "secretkey" not in text
+
+
+def test_authority_gate_off_has_no_key(monkeypatch):
+    monkeypatch.setattr(asset_declaration, "DECLARATION_DIMS", False)
+    w = asset_declaration.handle(
+        "asset-1", _decl(authority={"level": "holder"}))
+    assert "authority" not in w.row
+    assert asset_declaration.handle("asset-1", _decl(authority="x")) is not None

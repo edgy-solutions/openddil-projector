@@ -29,7 +29,8 @@ COLUMNS = (
     "asset_id text NOT NULL, serial text, unit text NOT NULL, originator_nation text NOT NULL, "
     "releasable_to text[] NOT NULL DEFAULT '{}', baseline_id text, declared_by text NOT NULL, "
     "declared_at timestamptz NOT NULL, source text NOT NULL, edge_id text NOT NULL, region_id text, "
-    "owning_tier text NOT NULL, dims jsonb, declared_under text, amend_reason text")
+    "owning_tier text NOT NULL, dims jsonb, declared_under text, amend_reason text, "
+    "authority jsonb CHECK (authority IS NULL OR jsonb_typeof(authority) = 'object')")
 
 
 def _require_dsn() -> str:
@@ -68,7 +69,7 @@ async def pool(monkeypatch):
         await admin.close()
 
 
-def _rec(hour, dims=None, reason=None):
+def _rec(hour, dims=None, reason=None, authority=None):
     rec = {"asset_id": "asset-1", "serial": "SN-1", "unit": "unit-a", "originator_nation": "ATL",
            "releasable_to": ["BDR"], "baseline_id": "bl-1", "declared_by": "operator-1",
            "declared_at": f"2026-12-01T0{hour}:00:00Z", "source": "amend-dims" if reason else "declare",
@@ -77,6 +78,8 @@ def _rec(hour, dims=None, reason=None):
         rec.update(dims=dims, declared_under="example:policy-2")
     if reason:
         rec["reason"] = reason
+    if authority is not None:
+        rec["authority"] = authority
     return rec
 
 
@@ -241,3 +244,33 @@ async def test_a_retried_record_is_counted_as_a_drop_and_changes_nothing(pool):
 async def test_table_exists_is_true_for_a_table_and_false_for_a_missing_one(pool):
     assert await pool.table_exists("asset_declaration_history") is True
     assert await pool.table_exists("no_such_table_here") is False
+
+
+async def _authorities(pool, table):
+    async with pool._pool.acquire() as conn:
+        rows = await conn.fetch(f"SELECT authority FROM {table} ORDER BY declared_at")
+    return [json.loads(r[0]) if isinstance(r[0], str) else r[0] for r in rows]
+
+
+async def test_authority_is_stored_cleared_by_a_newer_record_and_archived(pool):
+    old = {"level": "holder"}
+    await _apply(pool, asset_declaration, _rec(1, authority=old))
+    assert await _authorities(pool, "asset_declaration") == [old]
+    await _apply(pool, asset_declaration, _rec(2))
+    assert await _authorities(pool, "asset_declaration") == [None]
+    assert await _authorities(pool, "asset_declaration_history") == [old]
+
+
+async def test_an_amend_with_another_authority_archives_the_old_one(pool):
+    old, new = {"level": "holder"}, {"level": "central", "x": "holder"}
+    await _apply(pool, asset_declaration, _rec(1, authority=old))
+    await _apply(pool, asset_declaration, _rec(2, {"holder": ["H1"]}, "r2", authority=new))
+    assert await _authorities(pool, "asset_declaration") == [new]
+    assert await _authorities(pool, "asset_declaration_history") == [old]
+
+
+async def test_column_exists_true_and_false(pool):
+    assert await pool.column_exists("asset_declaration", "authority") is True
+    assert await pool.column_exists("asset_declaration_history", "authority") is True
+    assert await pool.column_exists("asset_declaration", "no_such_column") is False
+    assert await pool.column_exists("no_such_table_here", "authority") is False

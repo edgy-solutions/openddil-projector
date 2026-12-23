@@ -99,7 +99,7 @@ def test_amend_write_carries_reason_and_archive(gate_on):
     assert w.archive_to == "asset_declaration_history"
     assert w.row["amend_reason"] == "corrected holder"
     assert w.row["source"] == "amend-dims"
-    assert w.jsonb_columns == {"dims"}
+    assert w.jsonb_columns == {"dims", "authority"}
 
 
 def test_declare_stores_null_reason_and_still_archives(gate_on):
