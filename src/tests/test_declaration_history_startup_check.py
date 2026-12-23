@@ -97,3 +97,91 @@ async def test_gate_off_or_unmapped_makes_no_column_call(monkeypatch):
     monkeypatch.setattr(asset_declaration, "DECLARATION_DIMS", True)
     await main.check_declaration_history_table(_config("asset_correlation"), pool)
     assert pool.column_calls == []
+
+
+# --- main() ordering: the check runs before any consumer is built or run ---
+
+class _Stop(Exception):
+    """Private: raised by the fake worker to stop main() once it is reached."""
+
+
+class _MainPool(FakePool):
+    def __init__(self, events, exists=True, columns=True):
+        super().__init__(exists, columns)
+        self.events = events
+
+    async def connect(self):
+        self.events.append("connect")
+
+    async def table_exists(self, name):
+        self.events.append("table_exists")
+        return await super().table_exists(name)
+
+    async def column_exists(self, table, column):
+        self.events.append("column_exists")
+        return await super().column_exists(table, column)
+
+
+def _drive_main(monkeypatch, *, exists=True, columns=True):
+    """Patch everything main() touches before the consumers; return the event list."""
+    events = []
+
+    class Settings:
+        postgres_retry_base_seconds = 1
+        postgres_retry_max_seconds = 1
+
+    cfg = _config("asset_declaration")
+    cfg.edge_assignment = None
+    cfg.settings = Settings()
+
+    class FakeWorker:
+        def __init__(self, mapping, pool):
+            events.append("worker_constructed")
+            raise _Stop()
+
+        async def run(self):
+            events.append("worker_run")
+
+    async def fake_load_declared_load(pool):
+        events.append("load_declared_load")
+
+    monkeypatch.setattr(asset_declaration, "DECLARATION_DIMS", True)
+    monkeypatch.setattr(main, "load_config", lambda: cfg)
+    monkeypatch.setattr(main, "configure_edge_assignment", lambda c: None)
+    monkeypatch.setattr(main, "start_metrics_server", lambda: 0)
+    monkeypatch.setattr(main, "store_dsn_from_env", lambda: "fake-dsn")
+    monkeypatch.setattr(main, "PostgresPool",
+                        lambda *a, **k: _MainPool(events, exists, columns))
+    monkeypatch.setattr(main, "load_declared_load", fake_load_declared_load)
+    monkeypatch.setattr(main, "ConsumerWorker", FakeWorker)
+    return events
+
+
+async def test_main_table_missing_exits_before_any_consumer(monkeypatch):
+    events = _drive_main(monkeypatch, exists=False)
+    with pytest.raises(SystemExit) as exc:
+        await main.main()
+    assert exc.value.code == 1
+    assert "table_exists" in events
+    assert "worker_constructed" not in events
+    assert "worker_run" not in events
+
+
+async def test_main_authority_column_missing_exits_before_any_consumer(monkeypatch):
+    events = _drive_main(monkeypatch, columns={"asset_declaration_history"})
+    with pytest.raises(SystemExit) as exc:
+        await main.main()
+    assert exc.value.code == 1
+    assert "column_exists" in events
+    assert "worker_constructed" not in events
+    assert "worker_run" not in events
+
+
+async def test_main_check_queries_precede_first_consumer_construction(monkeypatch):
+    events = _drive_main(monkeypatch)
+    with pytest.raises(_Stop):
+        await main.main()
+    assert "worker_constructed" in events
+    first = events.index("worker_constructed")
+    assert "table_exists" in events[:first]
+    assert "column_exists" in events[:first]
