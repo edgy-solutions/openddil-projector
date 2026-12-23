@@ -363,3 +363,48 @@ def test_failed_row_write_is_counted_and_the_loop_goes_on(monkeypatch, caplog):
     assert calls >= 2
     assert C._value.get() == before + 1
     assert "RuntimeError" in caplog.text and "secret-ish" not in caplog.text
+
+
+# -- a huge sequence number does not stall the receiver --------------------------
+
+def _deadline(seconds: float = 5.0):
+    import contextlib
+    import signal
+
+    @contextlib.contextmanager
+    def cm():
+        if not hasattr(signal, "SIGALRM"):
+            yield
+            return
+
+        def _expired(signum, frame):
+            raise AssertionError(f"rows() did not return within {seconds}s: the tally is walking the seq range")
+
+        old = signal.signal(signal.SIGALRM, _expired)
+        signal.setitimer(signal.ITIMER_REAL, seconds)
+        try:
+            yield
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, old)
+
+    return cm()
+
+
+def test_huge_seq_gap_finishes_quickly_and_gives_the_librarys_loss_ratio():
+    from openddil_link import GapTracker
+    mon = _mon()
+    mon.ingest(_hb(seq=1, boot="A"), 1.0)
+    mon.ingest(_hb(seq=2 ** 62, boot="A"), 2.0)
+    ref = GapTracker(mon._th.fresh_max_age_s, mon._th.loss_window)
+    ref.observe(1, "A", 0, 1.0)
+    ref.observe(2 ** 62, "A", 0, 2.0)
+    with _deadline():
+        want = ref.tally(3.0).loss_ratio
+        row = _row(mon, 3.0)
+    # The ratio is whatever the library's rule gives (None while the window
+    # holds too little to judge); the receiver must pass it through unchanged.
+    if want is None:
+        assert row["loss_ratio"] is None
+    else:
+        assert row["loss_ratio"] == pytest.approx(want)
