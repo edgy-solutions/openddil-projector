@@ -236,3 +236,8 @@ async def test_a_retried_record_is_counted_as_a_drop_and_changes_nothing(pool):
     await _batch(pool, [rec])
     assert _dropped() == before + 1
     assert await _both(pool) == before_rows == ([(2, {"holder": ["H2"]}, "amend-dims", "r2")], [])
+
+
+async def test_table_exists_is_true_for_a_table_and_false_for_a_missing_one(pool):
+    assert await pool.table_exists("asset_declaration_history") is True
+    assert await pool.table_exists("no_such_table_here") is False
