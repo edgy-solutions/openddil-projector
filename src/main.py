@@ -474,21 +474,41 @@ async def check_declaration_history_table(config: Config, pool: Any) -> None:
 
     With PROJECTOR_DECLARATION_DIMS=1 every declaration write names the
     history table in the same statement; without the table each write fails,
-    is logged and skipped, and every declaration would be dropped. Gate off or
-    the handler unmapped: no query is made.
+    is logged and skipped, and every declaration would be dropped. The same
+    holds for the authority column on asset_declaration and the history table,
+    which must exist and be of type jsonb; a column of any other type, a
+    domain over jsonb included, is refused, and the fix is a type change, not
+    the migration. Gate off or the handler unmapped:
+    no query is made.
     """
     if not asset_declaration.DECLARATION_DIMS:
         return
     if not any(mp.handler == "asset_declaration" for mp in config.mappings):
         return
     table = asset_declaration.HISTORY_TABLE
-    if await pool.table_exists(table):
-        return
-    log.error(
-        "table %s does not exist but PROJECTOR_DECLARATION_DIMS=1 needs it: "
-        "apply the schema migration that creates it, or unset "
-        "PROJECTOR_DECLARATION_DIMS", table)
-    sys.exit(1)
+    if not await pool.table_exists(table):
+        log.error(
+            "table %s does not exist but PROJECTOR_DECLARATION_DIMS=1 needs "
+            "it: apply the schema migration that creates it, or unset "
+            "PROJECTOR_DECLARATION_DIMS", table)
+        sys.exit(1)
+    for name in (asset_declaration.TABLE, table):
+        if not await pool.column_exists(name, "authority"):
+            log.error(
+                "table %s has no column authority but "
+                "PROJECTOR_DECLARATION_DIMS=1 needs it: apply the schema "
+                "migration that adds it, or unset PROJECTOR_DECLARATION_DIMS",
+                name)
+            sys.exit(1)
+        found = await pool.column_type(name, "authority")
+        if found != "jsonb":
+            log.error(
+                "table %s has column authority of type %s but "
+                "PROJECTOR_DECLARATION_DIMS=1 needs it to be jsonb: change "
+                "the column's type to jsonb (the schema migration adds the "
+                "column only when it is absent and leaves an existing one as "
+                "it is), or unset PROJECTOR_DECLARATION_DIMS", name, found)
+            sys.exit(1)
 
 
 async def main() -> None:

@@ -12,6 +12,7 @@ DSN: PROJECTOR_TEST_PG_DSN. Unset locally -> skipped. Unset under CI -> FAILED.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import uuid
 
@@ -29,7 +30,8 @@ COLUMNS = (
     "asset_id text NOT NULL, serial text, unit text NOT NULL, originator_nation text NOT NULL, "
     "releasable_to text[] NOT NULL DEFAULT '{}', baseline_id text, declared_by text NOT NULL, "
     "declared_at timestamptz NOT NULL, source text NOT NULL, edge_id text NOT NULL, region_id text, "
-    "owning_tier text NOT NULL, dims jsonb, declared_under text, amend_reason text")
+    "owning_tier text NOT NULL, dims jsonb, declared_under text, amend_reason text, "
+    "authority jsonb CHECK (authority IS NULL OR jsonb_typeof(authority) = 'object')")
 
 
 def _require_dsn() -> str:
@@ -68,7 +70,7 @@ async def pool(monkeypatch):
         await admin.close()
 
 
-def _rec(hour, dims=None, reason=None):
+def _rec(hour, dims=None, reason=None, authority=None):
     rec = {"asset_id": "asset-1", "serial": "SN-1", "unit": "unit-a", "originator_nation": "ATL",
            "releasable_to": ["BDR"], "baseline_id": "bl-1", "declared_by": "operator-1",
            "declared_at": f"2026-12-01T0{hour}:00:00Z", "source": "amend-dims" if reason else "declare",
@@ -77,6 +79,8 @@ def _rec(hour, dims=None, reason=None):
         rec.update(dims=dims, declared_under="example:policy-2")
     if reason:
         rec["reason"] = reason
+    if authority is not None:
+        rec["authority"] = authority
     return rec
 
 
@@ -241,3 +245,198 @@ async def test_a_retried_record_is_counted_as_a_drop_and_changes_nothing(pool):
 async def test_table_exists_is_true_for_a_table_and_false_for_a_missing_one(pool):
     assert await pool.table_exists("asset_declaration_history") is True
     assert await pool.table_exists("no_such_table_here") is False
+
+
+async def _authorities(pool, table):
+    async with pool._pool.acquire() as conn:
+        rows = await conn.fetch(f"SELECT authority FROM {table} ORDER BY declared_at")
+    return [json.loads(r[0]) if isinstance(r[0], str) else r[0] for r in rows]
+
+
+async def test_authority_is_stored_cleared_by_a_newer_record_and_archived(pool):
+    old = {"level": "holder"}
+    await _apply(pool, asset_declaration, _rec(1, authority=old))
+    assert await _authorities(pool, "asset_declaration") == [old]
+    await _apply(pool, asset_declaration, _rec(2))
+    assert await _authorities(pool, "asset_declaration") == [None]
+    assert await _authorities(pool, "asset_declaration_history") == [old]
+
+
+async def test_an_amend_with_another_authority_archives_the_old_one(pool):
+    old, new = {"level": "holder"}, {"level": "central", "x": "holder"}
+    await _apply(pool, asset_declaration, _rec(1, authority=old))
+    await _apply(pool, asset_declaration, _rec(2, {"holder": ["H1"]}, "r2", authority=new))
+    assert await _authorities(pool, "asset_declaration") == [new]
+    assert await _authorities(pool, "asset_declaration_history") == [old]
+
+
+async def test_column_exists_true_and_false(pool):
+    assert await pool.column_exists("asset_declaration", "authority") is True
+    assert await pool.column_exists("asset_declaration_history", "authority") is True
+    assert await pool.column_exists("asset_declaration", "no_such_column") is False
+    assert await pool.column_exists("no_such_table_here", "authority") is False
+
+
+# --- the authority column at start and under the guard, against a real server ---
+
+class _Cfg:
+    mappings = [Mapping(topic="t", handler="asset_declaration", table="asset_declaration",
+                        consumer_group="g", decode_as="json", mode="upsert")]
+
+
+async def _own_tables(pool, current_authority, history_authority):
+    """Replace the fixture's two tables with ones whose authority column is as given
+    (None: no such column). The fixture's schema is dropped with them."""
+    def cols(authority):
+        base = COLUMNS.split(", authority jsonb")[0]
+        return base if authority is None else f"{base}, authority {authority}"
+    async with pool._pool.acquire() as conn:
+        await conn.execute("DROP TABLE asset_declaration; DROP TABLE asset_declaration_history")
+        await conn.execute(f"CREATE TABLE asset_declaration ({cols(current_authority)}, "
+                           "updated_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (asset_id))")
+        await conn.execute(f"CREATE TABLE asset_declaration_history ({cols(history_authority)}, "
+                           "replaced_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (asset_id, declared_at))")
+
+
+@pytest.mark.parametrize("current,history,refused,found", [
+    ("text", "jsonb", "asset_declaration", "text"),
+    ("jsonb", "text", "asset_declaration_history", "text"),
+    ("text", "text", "asset_declaration", "text")])
+async def test_a_non_jsonb_authority_column_exits_naming_the_table_the_type_and_the_gate(
+        pool, caplog, current, history, refused, found):
+    await _own_tables(pool, current, history)
+    with caplog.at_level(logging.ERROR, logger="projector"):
+        with pytest.raises(SystemExit) as exc:
+            await main.check_declaration_history_table(_Cfg(), pool)
+    assert exc.value.code == 1
+    errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+    assert len(errors) == 1
+    assert f"table {refused} has column authority of type {found}" in errors[0]
+    assert "jsonb" in errors[0]
+    assert "PROJECTOR_DECLARATION_DIMS" in errors[0]
+    assert "change the column's type to jsonb" in errors[0]
+    assert "or unset PROJECTOR_DECLARATION_DIMS" in errors[0]
+
+
+@pytest.mark.parametrize("current,history,refused", [
+    ("json", "jsonb", "asset_declaration"),
+    ("jsonb", "json", "asset_declaration_history")])
+async def test_a_json_authority_column_exits_naming_the_table_and_the_fix(
+        pool, caplog, current, history, refused):
+    await _own_tables(pool, current, history)
+    with caplog.at_level(logging.ERROR, logger="projector"):
+        with pytest.raises(SystemExit) as exc:
+            await main.check_declaration_history_table(_Cfg(), pool)
+    assert exc.value.code == 1
+    errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+    assert len(errors) == 1
+    assert f"table {refused} has column authority of type json " in errors[0]
+    assert "change the column's type to jsonb" in errors[0]
+    assert "or unset PROJECTOR_DECLARATION_DIMS" in errors[0]
+
+
+async def test_a_domain_over_jsonb_is_refused_on_purpose(pool, caplog):
+    # The refusal is on purpose and stricter than storage needs: a domain over
+    # jsonb stores the same values, but the catalog names the domain, the check
+    # asks for the built-in type, and the migration never makes a domain.
+    # The domain lives in the fixture's own schema, dropped with it.
+    async with pool._pool.acquire() as conn:
+        await conn.execute("CREATE DOMAIN authority_dom AS jsonb")
+    await _own_tables(pool, "authority_dom", "jsonb")
+    found = await pool.column_type("asset_declaration", "authority")
+    assert found.endswith("authority_dom")
+    with caplog.at_level(logging.ERROR, logger="projector"):
+        with pytest.raises(SystemExit) as exc:
+            await main.check_declaration_history_table(_Cfg(), pool)
+    assert exc.value.code == 1
+    errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+    assert len(errors) == 1
+    assert f"table asset_declaration has column authority of type {found} " in errors[0]
+    assert "change the column's type to jsonb" in errors[0]
+
+
+async def test_column_type_names_the_type_or_is_none(pool):
+    assert await pool.column_type("asset_declaration", "authority") == "jsonb"
+    await _own_tables(pool, "text", "jsonb")
+    assert await pool.column_type("asset_declaration", "authority") == "text"
+    await _own_tables(pool, "json", "jsonb")
+    assert await pool.column_type("asset_declaration", "authority") == "json"
+    assert await pool.column_type("asset_declaration", "no_such_column") is None
+    assert await pool.column_type("no_such_table_here", "authority") is None
+
+
+async def test_main_exits_on_a_text_authority_column_before_any_consumer(pool, monkeypatch, caplog):
+    await _own_tables(pool, "text", "jsonb")
+    async with pool._pool.acquire() as conn:
+        schema = await conn.fetchval("SELECT current_schema()")
+    dsn = f"{DSN}{'&' if '?' in DSN else '?'}search_path={schema}"
+    built = []
+
+    class Settings:
+        postgres_retry_base_seconds = 1
+        postgres_retry_max_seconds = 1
+
+    cfg = _Cfg()
+    cfg.edge_assignment = None
+    cfg.settings = Settings()
+
+    class FakeWorker:
+        def __init__(self, mapping, pool):
+            built.append(mapping)
+            raise AssertionError("a consumer was built")
+
+    async def fake_load_declared_load(p):
+        built.append("load_declared_load")
+
+    monkeypatch.setattr(main, "load_config", lambda: cfg)
+    monkeypatch.setattr(main, "configure_edge_assignment", lambda c: None)
+    monkeypatch.setattr(main, "start_metrics_server", lambda: 0)
+    monkeypatch.setattr(main, "store_dsn_from_env", lambda: dsn)
+    monkeypatch.setattr(main, "load_declared_load", fake_load_declared_load)
+    monkeypatch.setattr(main, "ConsumerWorker", FakeWorker)
+    with caplog.at_level(logging.ERROR, logger="projector"):
+        with pytest.raises(SystemExit) as exc:
+            await main.main()
+    assert exc.value.code == 1
+    errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+    assert len(errors) == 1
+    assert "table asset_declaration has column authority of type text" in errors[0]
+    assert built == []
+
+
+@pytest.mark.parametrize("current,history,lacking", [
+    ("jsonb", None, "asset_declaration_history"), (None, "jsonb", "asset_declaration")])
+async def test_a_mixed_state_exits_naming_the_table_the_column_and_the_gate(pool, caplog, current, history, lacking):
+    await _own_tables(pool, current, history)
+    with caplog.at_level(logging.ERROR, logger="projector"):
+        with pytest.raises(SystemExit) as exc:
+            await main.check_declaration_history_table(_Cfg(), pool)
+    assert exc.value.code == 1
+    errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+    assert len(errors) == 1
+    assert f"table {lacking} has no column authority" in errors[0]
+    assert "PROJECTOR_DECLARATION_DIMS" in errors[0]
+
+
+async def _history_count(pool):
+    async with pool._pool.acquire() as conn:
+        return await conn.fetchval("SELECT count(*) FROM asset_declaration_history")
+
+
+async def test_an_older_record_with_authority_after_a_newer_one_without_changes_nothing(pool):
+    await _batch(pool, [_rec(2)])
+    before = _dropped()
+    await _batch(pool, [_rec(1, authority={"level": "holder"})])
+    assert _dropped() == before + 1
+    assert await _authorities(pool, "asset_declaration") == [None]
+    assert await _rows(pool, "asset_declaration") == [(2, None, "declare", None)]
+    assert await _history_count(pool) == 0
+
+
+async def test_a_record_at_the_same_time_with_another_authority_changes_nothing(pool):
+    await _batch(pool, [_rec(2)])
+    before = _dropped()
+    await _batch(pool, [_rec(2, authority={"level": "holder"})])
+    assert _dropped() == before + 1
+    assert await _authorities(pool, "asset_declaration") == [None]
+    assert await _history_count(pool) == 0

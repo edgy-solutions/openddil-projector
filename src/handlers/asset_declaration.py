@@ -14,6 +14,14 @@ of strings; stored as jsonb, absent -> NULL, never []) and `declared_under`
 (string, absent/empty -> NULL). Lists are stored as given; the door sorts.
 With the gate off the row has neither key.
 
+The gate also carries an optional `authority`: an object mapping a dimension
+key (non-empty string) to "holder" or "central", who had the authority to
+widen that dimension. It applies to every allowed source. Absent, null or {}
+-> NULL (a newer record without it clears a stored one); stored as jsonb.
+Anything else (not an object, an empty or non-string key, a value other than
+the two) is refused as bad_authority, naming only the field. With the gate
+off the row has no `authority` key.
+
 `serial` and `baseline_id` of null / "" / "none" are stored as NULL.
 Gate on, `source` may also be "amend-dims": a full declaration record plus
 `reason` (non-empty string, required, else missing_field naming only the
@@ -105,6 +113,28 @@ def _checked_dims(decoded: dict[str, Any], label: str):
     return True, dims
 
 
+_AUTHORITY_VALUES = ("holder", "central")
+
+
+def _checked_authority(decoded: dict[str, Any], label: str):
+    """(ok, authority). authority is None when absent, null or {}; ok False
+    after refusing. The detail names the field and the type, never a value."""
+    authority = decoded.get("authority")
+    if authority is None:
+        return True, None
+    if not isinstance(authority, dict):
+        refuse_row(label, "bad_authority",
+                   f"authority is {type(authority).__name__}, not an object")
+        return False, None
+    for name, value in authority.items():
+        if not _nonempty_str(name) or value not in _AUTHORITY_VALUES \
+                or not isinstance(value, str):
+            refuse_row(label, "bad_authority",
+                       "authority has a bad key or value")
+            return False, None
+    return True, authority or None
+
+
 def handle(key: str, decoded: dict[str, Any]) -> Write | None:
     checked = validate_declaration(decoded, LABEL)
     if checked is None:
@@ -132,6 +162,10 @@ def handle(key: str, decoded: dict[str, Any]) -> Write | None:
         # NULL, never {} or []: an absent dimension is not an empty one, and
         # a redeclaration without dims must overwrite (not keep) stale dims.
         row["dims"] = dims
+        ok, authority = _checked_authority(decoded, LABEL)
+        if not ok:
+            return None
+        row["authority"] = authority
         row["declared_under"] = none_if_unset(decoded.get("declared_under"))
         reason = None
         if decoded["source"] == AMEND_SOURCE:
@@ -142,5 +176,5 @@ def handle(key: str, decoded: dict[str, Any]) -> Write | None:
         row["amend_reason"] = reason
     return Write(table=TABLE, mode="upsert",
                  key_columns=["asset_id"], row=row,
-                 jsonb_columns={"dims"} if DECLARATION_DIMS else set(),
+                 jsonb_columns={"dims", "authority"} if DECLARATION_DIMS else set(),
                  archive_to=HISTORY_TABLE if DECLARATION_DIMS else None)
