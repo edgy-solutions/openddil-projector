@@ -209,3 +209,48 @@ async def test_every_kind_is_stored_and_a_withdrawal_replaces_its_own_row(pool):
         ("r", "active", ["entity"], ["BDR"], False, None),
         ("s", "withdrawn", ["entity"], [], True, "H1"),
         ("x", "active", None, None, True, None)]
+
+
+# -- the gate says so when its value is not recognised -----------------------
+
+def _gate_lines(monkeypatch, caplog, value):
+    import config
+    config._gate_warned.clear()
+    monkeypatch.delenv(GATE, raising=False)
+    if value is not None:
+        monkeypatch.setenv(GATE, value)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="projector.config"):
+        load_config(CONFIG_YAML)
+    return [r for r in caplog.records if GATE in r.getMessage()]
+
+
+def test_gate_set_and_recognised_logs_nothing(monkeypatch, caplog):
+    assert _gate_lines(monkeypatch, caplog, "1") == []
+
+
+@pytest.mark.parametrize("value", [None, ""])
+def test_gate_unset_logs_nothing(monkeypatch, caplog, value):
+    assert _gate_lines(monkeypatch, caplog, value) == []
+
+
+@pytest.mark.parametrize("value", ["true", "0", "yes"])
+def test_gate_set_and_unrecognised_logs_one_line(monkeypatch, caplog, value):
+    import config
+    lines = _gate_lines(monkeypatch, caplog, value)
+    assert len(lines) == 1 and lines[0].levelno == logging.WARNING
+    assert value in lines[0].getMessage() and "'1'" in lines[0].getMessage()
+    assert "site-declarations" not in load_config(CONFIG_YAML).mapping_by_topic()
+    # A reload with the same value does not repeat the line.
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="projector.config"):
+        load_config(CONFIG_YAML)
+    assert [r for r in caplog.records if GATE in r.getMessage()] == []
+    config._gate_warned.clear()
+
+
+def test_gate_line_echoes_at_most_forty_characters(monkeypatch, caplog):
+    lines = _gate_lines(monkeypatch, caplog, "x" * 100)
+    assert len(lines) == 1
+    msg = lines[0].getMessage()
+    assert "x" * 40 in msg and "x" * 41 not in msg
