@@ -18,7 +18,10 @@ import uuid
 import asyncpg
 import pytest
 
+import main
+from config import Mapping
 from handlers import asset_correlation, asset_declaration
+from metrics import DECLARATION_NOT_NEWER_DROPPED
 from persistence.postgres import PostgresPool
 
 DSN = os.environ.get("PROJECTOR_TEST_PG_DSN")
@@ -120,3 +123,116 @@ async def test_an_amend_leaves_a_correlation_alone_and_restores_a_missing_one(po
         await conn.execute("DELETE FROM asset_correlation")
     await _apply(pool, asset_correlation, amend)
     assert [tuple(r) for r in await source()] == [("amend-dims", "operator-2")]
+
+
+def _amended(hour, reason, holder):
+    return _rec(hour, {"holder": [holder]}, reason)
+
+
+async def _both(pool):
+    return (await _rows(pool, "asset_declaration"),
+            await _rows(pool, "asset_declaration_history"))
+
+
+async def test_a_newer_record_then_an_older_one_leaves_the_newer_current(pool):
+    await _apply(pool, asset_declaration, _amended(3, "r3", "H3"))
+    await _apply(pool, asset_declaration, _amended(2, "r2", "H2"))
+    assert await _both(pool) == ([(3, {"holder": ["H3"]}, "amend-dims", "r3")], [])
+
+
+async def test_an_amend_at_the_current_declared_at_changes_nothing(pool):
+    await _apply(pool, asset_declaration, _amended(2, "r2", "H2"))
+    await _apply(pool, asset_declaration, _amended(2, "other", "HX"))
+    assert await _both(pool) == ([(2, {"holder": ["H2"]}, "amend-dims", "r2")], [])
+
+
+async def test_an_older_record_then_a_newer_one_archives_the_older(pool):
+    await _apply(pool, asset_declaration, _amended(2, "r2", "H2"))
+    await _apply(pool, asset_declaration, _amended(3, "r3", "H3"))
+    assert await _both(pool) == ([(3, {"holder": ["H3"]}, "amend-dims", "r3")],
+                                 [(2, {"holder": ["H2"]}, "amend-dims", "r2")])
+
+
+async def test_an_exact_replay_changes_nothing(pool):
+    rec = _amended(2, "r2", "H2")
+    await _apply(pool, asset_declaration, rec)
+    before = await _both(pool)
+    await _apply(pool, asset_declaration, rec)
+    assert await _both(pool) == before == ([(2, {"holder": ["H2"]}, "amend-dims", "r2")], [])
+
+
+async def test_a_first_insert_with_no_stored_row_inserts(pool):
+    assert await _both(pool) == ([], [])
+    await _apply(pool, asset_declaration, _rec(1))
+    assert await _both(pool) == ([(1, None, "declare", None)], [])
+
+
+class _Msg:
+    def __init__(self, rec):
+        self._v = json.dumps(rec).encode()
+
+    def key(self):
+        return b"asset-1"
+
+    def value(self):
+        return self._v
+
+
+def _worker(pool):
+    w = main.ConsumerWorker.__new__(main.ConsumerWorker)
+    w.mapping = Mapping(topic="t", handler="asset_declaration", table="asset_declaration",
+                        consumer_group="g", decode_as="json", mode="upsert")
+    w._pool = pool
+    w._handler = asset_declaration.handle
+    w._decode = main.decode_json
+    return w
+
+
+async def _batch(pool, recs):
+    w = _worker(pool)
+    for msg in w._coalesce([_Msg(r) for r in recs]):
+        await w._persist(msg)
+
+
+async def test_one_batch_newer_then_older_ends_with_the_newer_current(pool):
+    await _batch(pool, [_amended(3, "r3", "H3"), _amended(2, "r2", "H2")])
+    assert await _both(pool) == ([(3, {"holder": ["H3"]}, "amend-dims", "r3")], [])
+
+
+async def test_one_batch_older_then_newer_ends_with_the_older_archived(pool):
+    await _batch(pool, [_amended(2, "r2", "H2"), _amended(3, "r3", "H3")])
+    assert await _both(pool) == ([(3, {"holder": ["H3"]}, "amend-dims", "r3")],
+                                 [(2, {"holder": ["H2"]}, "amend-dims", "r2")])
+
+
+async def _exec(pool, rec):
+    return await pool.execute(asset_declaration.handle(rec["asset_id"], rec))
+
+
+async def test_execute_reports_one_for_a_written_declaration_and_zero_for_a_dropped_one(pool):
+    assert await _exec(pool, _amended(2, "r2", "H2")) == 1      # first insert
+    assert await _exec(pool, _amended(3, "r3", "H3")) == 1      # older then newer
+    assert await _exec(pool, _amended(2, "r2", "H2")) == 0      # newer then older
+    assert await _exec(pool, _amended(3, "other", "HX")) == 0   # same-time amend
+    assert await _exec(pool, _amended(3, "r3", "H3")) == 0      # exact replay
+
+
+def _dropped():
+    return DECLARATION_NOT_NEWER_DROPPED.labels(table="asset_declaration")._value.get()
+
+
+async def test_an_older_record_after_a_newer_one_is_counted_once_through_the_consumer(pool):
+    await _batch(pool, [_amended(3, "r3", "H3")])
+    before = _dropped()
+    await _batch(pool, [_amended(2, "r2", "H2")])
+    assert _dropped() == before + 1
+    assert await _both(pool) == ([(3, {"holder": ["H3"]}, "amend-dims", "r3")], [])
+
+
+async def test_a_retried_record_is_counted_as_a_drop_and_changes_nothing(pool):
+    rec = _amended(2, "r2", "H2")
+    await _batch(pool, [rec])
+    before_rows, before = await _both(pool), _dropped()
+    await _batch(pool, [rec])
+    assert _dropped() == before + 1
+    assert await _both(pool) == before_rows == ([(2, {"holder": ["H2"]}, "amend-dims", "r2")], [])

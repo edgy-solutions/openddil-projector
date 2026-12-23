@@ -18,9 +18,12 @@ With the gate off the row has neither key.
 Gate on, `source` may also be "amend-dims": a full declaration record plus
 `reason` (non-empty string, required, else missing_field naming only the
 field). The Write is the same upsert; with the gate on every Write carries
-archive_to="asset_declaration_history", so a record that replaces a stored
-row with an older declared_at copies that row there first. `reason` is
-stored in amend_reason (the amend's reason, else NULL).
+archive_to="asset_declaration_history". With the gate on, a record whose
+declared_at is strictly newer than the stored row's copies that row to the
+history and replaces it; a record that is not newer (same or older) leaves
+the stored row alone, writes no history row, and is counted in
+`projector_declaration_not_newer_dropped_total`. With the gate off there is
+no guard. `reason` is stored in amend_reason (the amend's reason, else NULL).
 
 Not pruned: the table has no asset_ttl_hours entry.
 """

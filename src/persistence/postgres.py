@@ -113,9 +113,11 @@ class Write:
                 (telemetry_latest_state at this tier) labels the row. The
                 row is inserted only when that record carries a nation;
                 `row` must not hold the label columns itself.
-    archive_to — upsert only: a history table. The statement first copies the
-                stored row for the key into it when the incoming row's
-                declared_at is newer than the stored one (see build_sql).
+    archive_to — upsert only: a history table. The incoming row replaces the
+                stored row for the key only when its declared_at is newer
+                than the stored one; the statement then first copies the
+                stored row into the history. A same or older declared_at
+                changes nothing (see build_sql).
     """
 
     table: str
@@ -427,10 +429,15 @@ class PostgresPool:
             # One statement, so an outage is retried like any write. Both
             # parts see one snapshot, so the CTE copies the OLD row. The
             # copy is by column name: every column of `row` except
-            # updated_at, plus replaced_at. Same or older declared_at
-            # archives nothing. The history's PK (asset_id, declared_at)
-            # makes a replay a no-op (bare ON CONFLICT DO NOTHING).
+            # updated_at, plus replaced_at. The current row is replaced, and
+            # the old one copied, only when the incoming declared_at is
+            # strictly newer than the stored one. A same or older declared_at
+            # leaves the current row and the history as they are. The
+            # history's PK (asset_id, declared_at) makes a replay a no-op
+            # (bare ON CONFLICT DO NOTHING).
             t = write.table
+            upsert_sql += (f' WHERE "{t}"."declared_at" < '
+                           'EXCLUDED."declared_at"')
             copied = ", ".join(f'"{c}"' for c in cols if c != "updated_at")
             src = ", ".join(f'"{t}"."{c}"' for c in cols if c != "updated_at")
             where = " AND ".join(
@@ -488,8 +495,10 @@ class PostgresPool:
         (`labels_from_record`) returns one of LABELLED_APPEND_OUTCOMES; a
         store outage is retried here like any write, so a refusal is only
         ever the record's answer. Other modes are unchanged: no
-        caller of "upsert"/"append" reads a return value today, so this
-        stays None for them rather than guessing at a meaning.
+        caller of an ordinary "upsert"/"append" reads a return value, so this
+        stays None for them rather than guessing at a meaning. An upsert with
+        `archive_to` also returns the count: 1 when the row was inserted or
+        replaced, 0 when the declared_at guard left the stored row alone.
         """
         if self._pool is None:
             raise RuntimeError("PostgresPool.execute called before connect()")
@@ -504,7 +513,8 @@ class PostgresPool:
                     return self.labelled_append_outcome(rec[0], rec[1], rec[2])
                 async with self._pool.acquire() as conn:
                     result = await conn.execute(sql, *values)
-                if write.mode == "update":
+                if write.mode == "update" or (write.mode == "upsert"
+                                              and write.archive_to is not None):
                     try:
                         return int(result.split()[-1])
                     except (ValueError, IndexError):  # pragma: no cover

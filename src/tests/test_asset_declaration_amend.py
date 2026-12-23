@@ -186,6 +186,31 @@ def test_archive_sql_does_not_depend_on_row_order(gate_on):
     assert f'"declared_at" < ${k("declared_at") + 1} ' in sql
 
 
+def test_archive_upsert_is_gated_on_declared_at_and_keeps_the_copy_condition(gate_on):
+    w = asset_declaration.handle("asset-1", _amend())
+    sql = PostgresPool.build_sql(w)
+    k = list(w.row).index
+    assert sql.endswith(' WHERE "asset_declaration"."declared_at" < EXCLUDED."declared_at"')
+    assert f'AND "asset_declaration"."declared_at" < ${k("declared_at") + 1} ' in sql
+    assert sql.count("EXCLUDED.\"declared_at\"") == 2  # the SET and the WHERE
+
+
+def test_write_without_archive_to_renders_as_before(gate_on, monkeypatch):
+    w = asset_declaration.handle("asset-1", _amend())
+    plain = Write(table=w.table, mode=w.mode, key_columns=w.key_columns,
+                  row=w.row, jsonb_columns=w.jsonb_columns)
+    sql = PostgresPool.build_sql(plain)
+    assert sql.startswith('INSERT INTO "asset_declaration"')
+    assert "WHERE" not in sql and "WITH" not in sql
+    monkeypatch.setattr(asset_declaration, "DECLARATION_DIMS", False)
+    off = asset_declaration.handle("asset-1", _rec())
+    assert off.archive_to is None
+    off_plain = Write(table=off.table, mode=off.mode, key_columns=off.key_columns,
+                      row=off.row, jsonb_columns=off.jsonb_columns)
+    assert PostgresPool.build_sql(off) == PostgresPool.build_sql(off_plain)
+    assert "WHERE" not in PostgresPool.build_sql(off)
+
+
 def test_archive_to_only_for_upsert():
     row = {"asset_id": "a", "declared_at": 1}
     for mode in ("append", "update"):
