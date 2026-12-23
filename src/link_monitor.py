@@ -624,9 +624,12 @@ async def _upsert_pass(state: LinkState, planner: LinkWritePlanner, pool: Postgr
     row is frozen at its last view until a later pass writes it, the same as
     every row while the monitor is not started. Nothing marks such a row. A
     reader has to take a row whose `updated_at` is old as not current; the
-    frontend's link reading does (older than two heartbeat periods plus 10 s
-    reads as unknown). Nothing reads `decided_at` yet, and a reader of it
-    needs the same rule."""
+    frontend's link reading does: a row older than two write refreshes plus
+    10 s reads as unknown. The refresh meant is `LINK_STATUS_HEARTBEAT_S`
+    above (30 s by default, so 70 s), which the chart also declares to the
+    frontend as the link heartbeat; it is not `LINK_HEARTBEAT_PERIOD_S`, the
+    2 s between heartbeats on the link. Nothing reads `decided_at` yet, and
+    a reader of it needs the same rule."""
     try:
         for link_id in state.expected:
             try:
