@@ -84,3 +84,34 @@ def test_an_inserted_band_row_is_an_upsert_and_not_a_refusal():
     assert _value(UPSERTS, table="tactical_events") == upserts_before + 1
     assert _value(BAND_ROWS_REFUSED, type="openddil.element.band",
                   reason="no_label_record") == refused_before
+
+
+# -- tombstones: a null value skips the decoder only where the mapping asks --
+
+def _tombstone_worker(tombstones, seen):
+    worker = _worker(_Pool(None))
+    worker.mapping = Mapping(
+        topic="t", handler="h", table="tbl", consumer_group="g",
+        decode_as="json", mode="upsert", tombstones=tombstones)
+
+    def handler(key, decoded):
+        seen.append((key, decoded))
+
+    def decode(raw):
+        raise main.DecodeError("tombstone?")
+
+    worker._handler = handler
+    worker._decode = decode
+    return worker
+
+
+def test_null_value_reaches_the_handler_as_none_when_tombstones_on():
+    seen = []
+    asyncio.run(_tombstone_worker(True, seen)._persist(_Msg(None)))
+    assert seen == [("asset-a", None)]
+
+
+def test_null_value_is_still_a_decode_error_by_default():
+    seen = []
+    asyncio.run(_tombstone_worker(False, seen)._persist(_Msg(None)))
+    assert seen == []

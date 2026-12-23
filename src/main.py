@@ -170,7 +170,10 @@ class ConsumerWorker:
         key = msg.key().decode("utf-8") if msg.key() else ""
 
         try:
-            decoded = self._decode(raw)
+            if raw is None and self.mapping.tombstones:
+                decoded = None
+            else:
+                decoded = self._decode(raw)
         except DecodeError as exc:
             reason = type(exc).__name__
             sig = (topic, str(exc)[:80])

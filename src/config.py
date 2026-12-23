@@ -26,6 +26,7 @@ DEFAULT_CONFIG_PATH = "/app/src/config/projector_config.yaml"
 #   asset_declaration         ADR-0050: declare-and-expect, declared assets
 #   asset_correlation         ADR-0050: declare-and-expect, correlations
 #   asset_fielding            ADR-0050: declare-and-expect, fielding
+#   asset_registry            ADR-0032: registry-sync reference data; HQ owns it
 # NOT here, on purpose: parts_availability and the region_* rollups are
 # refreshed tables (each write replaces the last), not records.
 NEVER_PRUNED_TABLES = frozenset({
@@ -37,6 +38,7 @@ NEVER_PRUNED_TABLES = frozenset({
     "asset_declaration",
     "asset_correlation",
     "asset_fielding",
+    "asset_registry",
 })
 
 
@@ -70,6 +72,10 @@ class Mapping:
     # prune gate needs a TTL of minutes, not hours (e.g. 0.01h ~= 36s), and
     # 0 must keep meaning "disabled" for both types.
     asset_ttl_hours: float | None = None
+    # A null message value (a compaction tombstone) skips the decoder and
+    # reaches the handler as decoded=None. False: a null value stays a decode
+    # error, logged and skipped.
+    tombstones: bool = False
 
 
 @dataclass
@@ -159,6 +165,7 @@ def load_config(path: Path | None = None) -> Config:
                 mode=mode,
                 retention_hours=entry.get("retention_hours"),
                 asset_ttl_hours=asset_ttl,
+                tombstones=bool(entry.get("tombstones", False)),
             )
         )
 

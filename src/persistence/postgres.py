@@ -95,7 +95,9 @@ class Write:
                 claim that must be able to modify an existing asset without
                 ever being able to conjure a new one, such as a Remove
                 Entity for an asset_id this projector has no prior record
-                of — see handlers/telemetry_latest.py's status-only branch)
+                of — see handlers/telemetry_latest.py's status-only branch),
+                or "delete" (DELETE by `key_columns`, whose values are taken
+                from `row`; a no-op when no row matches)
     key_columns — primary-key column(s); the conflict target
     row       — column -> value. Values destined for jsonb columns are
                 plain Python lists/dicts; `jsonb_columns` says which.
@@ -118,6 +120,10 @@ class Write:
     jsonb_columns: set[str] = field(default_factory=set)
     revive: Revive | None = None
     labels_from_record: str | None = None
+    # upsert only: stale-write guard. Each named column must be in `row`; on
+    # conflict the update applies only when the stored value is NULL or <=
+    # the incoming one (an equal value rewrites, so a replay is idempotent).
+    guard: tuple[str, ...] | None = None
 
 
 # What `execute` returns for a labelled append. The two refusals are the
@@ -272,6 +278,12 @@ class PostgresPool:
                 raise ValueError(
                     "Write.labels_from_record rows must not carry "
                     "originator_nation / releasable_to: the record labels them")
+        if write.guard is not None:
+            if write.mode != "upsert":
+                raise ValueError("Write.guard is only valid for mode 'upsert'")
+            if not write.guard or any(g not in write.row for g in write.guard):
+                raise ValueError(
+                    "Write.guard columns must be non-empty and keys in row")
         placeholders = [f"${i + 1}" for i in range(len(cols))]
         col_list = ", ".join(f'"{c}"' for c in cols)
         val_list = ", ".join(placeholders)
@@ -330,6 +342,13 @@ class PostgresPool:
                 f"WHERE {where_clause}"
             )
 
+        if write.mode == "delete":
+            where_clause = " AND ".join(
+                f'"{c}" = {placeholders[cols.index(c)]}'
+                for c in write.key_columns
+            )
+            return f'DELETE FROM "{write.table}" WHERE {where_clause}'
+
         # upsert: overwrite every non-key column on conflict.
         updates = ", ".join(
             f'"{c}" = EXCLUDED."{c}"'
@@ -357,10 +376,18 @@ class PostgresPool:
                 f'ELSE "{t}"."{c}" END'
             )
             updates = f"{updates}, {revive_sql}" if updates else revive_sql
+        guard_sql = ""
+        if write.guard is not None:
+            t = write.table
+            fmt = ('"{t}"."{g}" IS NULL OR "{t}"."{g}" <= EXCLUDED."{g}"'
+                   if len(write.guard) == 1 else
+                   '("{t}"."{g}" IS NULL OR "{t}"."{g}" <= EXCLUDED."{g}")')
+            guard_sql = " WHERE " + " AND ".join(
+                fmt.format(t=t, g=g) for g in write.guard)
         return (
             f'INSERT INTO "{write.table}" ({col_list}) '
             f"VALUES ({val_list}) "
-            f"ON CONFLICT ({conflict}) DO UPDATE SET {updates}"
+            f"ON CONFLICT ({conflict}) DO UPDATE SET {updates}{guard_sql}"
         )
 
     @staticmethod
