@@ -618,7 +618,15 @@ async def _upsert_pass(state: LinkState, planner: LinkWritePlanner, pool: Postgr
     the pass goes on; a link whose row cannot be built, planned or recorded is
     counted by link and skipped; any other exception (rows, plan, record) is counted as a
     pass failure and logged by class name only, so the loop reaches the next
-    pass."""
+    pass.
+
+    A link that is skipped, or whose write failed, keeps the row it had: the
+    row is frozen at its last view until a later pass writes it, the same as
+    every row while the monitor is not started. Nothing marks such a row. A
+    reader has to take a row whose `updated_at` is old as not current; the
+    frontend's link reading does (older than two heartbeat periods plus 10 s
+    reads as unknown). Nothing reads `decided_at` yet, and a reader of it
+    needs the same rule."""
     try:
         for link_id in state.expected:
             try:
