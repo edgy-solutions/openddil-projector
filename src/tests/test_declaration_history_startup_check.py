@@ -11,11 +11,19 @@ from handlers import asset_declaration
 
 
 class FakePool:
-    def __init__(self, exists, columns=True):
+    def __init__(self, exists, columns=True, types=None):
         self.exists = exists
         self.columns = columns  # True, or the set of tables lacking it
+        self.types = types or {}  # table -> type name; default jsonb
         self.calls = []
         self.column_calls = []
+        self.type_calls = []
+
+    async def column_type(self, table, column):
+        self.type_calls.append((table, column))
+        if self.columns is not True and table in self.columns:
+            return None
+        return self.types.get(table, "jsonb")
 
     async def column_exists(self, table, column):
         self.column_calls.append((table, column))
@@ -90,6 +98,38 @@ async def test_both_authority_columns_present_returns(monkeypatch):
                                  ("asset_declaration_history", "authority")]
 
 
+@pytest.mark.parametrize("table", ["asset_declaration", "asset_declaration_history"])
+async def test_a_text_authority_column_exits_with_one_error_naming_the_type(
+        monkeypatch, caplog, table):
+    monkeypatch.setattr(asset_declaration, "DECLARATION_DIMS", True)
+    pool = FakePool(True, types={table: "text"})
+    with caplog.at_level(logging.ERROR, logger="projector"):
+        with pytest.raises(SystemExit) as exc:
+            await main.check_declaration_history_table(_config("asset_declaration"), pool)
+    assert exc.value.code == 1
+    errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+    assert len(errors) == 1
+    for word in (table, "authority", "text", "jsonb", "PROJECTOR_DECLARATION_DIMS"):
+        assert word in errors[0]
+
+
+async def test_two_jsonb_authority_columns_pass(monkeypatch):
+    monkeypatch.setattr(asset_declaration, "DECLARATION_DIMS", True)
+    pool = FakePool(True, types={})
+    await main.check_declaration_history_table(_config("asset_declaration"), pool)
+    assert pool.type_calls == [("asset_declaration", "authority"),
+                               ("asset_declaration_history", "authority")]
+
+
+async def test_gate_off_or_unmapped_makes_no_type_call(monkeypatch):
+    pool = FakePool(True, types={"asset_declaration": "text"})
+    monkeypatch.setattr(asset_declaration, "DECLARATION_DIMS", False)
+    await main.check_declaration_history_table(_config("asset_declaration"), pool)
+    monkeypatch.setattr(asset_declaration, "DECLARATION_DIMS", True)
+    await main.check_declaration_history_table(_config("asset_correlation"), pool)
+    assert pool.type_calls == []
+
+
 async def test_gate_off_or_unmapped_makes_no_column_call(monkeypatch):
     pool = FakePool(True, columns={"asset_declaration"})
     monkeypatch.setattr(asset_declaration, "DECLARATION_DIMS", False)
@@ -120,6 +160,10 @@ class _MainPool(FakePool):
     async def column_exists(self, table, column):
         self.events.append("column_exists")
         return await super().column_exists(table, column)
+
+    async def column_type(self, table, column):
+        self.events.append("column_type")
+        return await super().column_type(table, column)
 
 
 def _drive_main(monkeypatch, *, exists=True, columns=True):
@@ -185,3 +229,4 @@ async def test_main_check_queries_precede_first_consumer_construction(monkeypatc
     first = events.index("worker_constructed")
     assert "table_exists" in events[:first]
     assert "column_exists" in events[:first]
+    assert "column_type" in events[:first]

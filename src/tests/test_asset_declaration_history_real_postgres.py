@@ -298,24 +298,30 @@ async def _own_tables(pool, current_authority, history_authority):
                            "replaced_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (asset_id, declared_at))")
 
 
-@pytest.mark.parametrize("current,history", [("text", "jsonb"), ("jsonb", "text")])
-async def test_known_gap_a_text_authority_column_passes_the_startup_check(pool, current, history):
-    # KNOWN GAP: check_declaration_history_table tests the column by name only. It should
-    # refuse to start when authority is not jsonb; today it returns without complaint.
+@pytest.mark.parametrize("current,history,refused,found", [
+    ("text", "jsonb", "asset_declaration", "text"),
+    ("jsonb", "text", "asset_declaration_history", "text"),
+    ("text", "text", "asset_declaration", "text")])
+async def test_a_non_jsonb_authority_column_exits_naming_the_table_the_type_and_the_gate(
+        pool, caplog, current, history, refused, found):
     await _own_tables(pool, current, history)
-    assert await main.check_declaration_history_table(_Cfg(), pool) is None
+    with caplog.at_level(logging.ERROR, logger="projector"):
+        with pytest.raises(SystemExit) as exc:
+            await main.check_declaration_history_table(_Cfg(), pool)
+    assert exc.value.code == 1
+    errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+    assert len(errors) == 1
+    assert f"table {refused} has column authority of type {found}" in errors[0]
+    assert "jsonb" in errors[0]
+    assert "PROJECTOR_DECLARATION_DIMS" in errors[0]
 
 
-async def test_known_gap_a_declaration_with_authority_is_stored_as_text_in_a_text_column(pool):
-    # KNOWN GAP: with a text authority column the write succeeds and the JSON text is taken
-    # silently; the startup check should have refused that column (see the test above).
-    await _own_tables(pool, "text", "text")
-    authority = {"level": "holder"}
-    await _apply(pool, asset_declaration, _rec(1, authority=authority))
-    async with pool._pool.acquire() as conn:
-        stored = await conn.fetchval("SELECT authority FROM asset_declaration")
-    assert isinstance(stored, str)
-    assert json.loads(stored) == authority
+async def test_column_type_names_the_type_or_is_none(pool):
+    assert await pool.column_type("asset_declaration", "authority") == "jsonb"
+    await _own_tables(pool, "text", "jsonb")
+    assert await pool.column_type("asset_declaration", "authority") == "text"
+    assert await pool.column_type("asset_declaration", "no_such_column") is None
+    assert await pool.column_type("no_such_table_here", "authority") is None
 
 
 @pytest.mark.parametrize("current,history,lacking", [
