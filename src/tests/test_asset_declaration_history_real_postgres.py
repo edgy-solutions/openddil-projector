@@ -314,14 +314,94 @@ async def test_a_non_jsonb_authority_column_exits_naming_the_table_the_type_and_
     assert f"table {refused} has column authority of type {found}" in errors[0]
     assert "jsonb" in errors[0]
     assert "PROJECTOR_DECLARATION_DIMS" in errors[0]
+    assert "change the column's type to jsonb" in errors[0]
+    assert "or unset PROJECTOR_DECLARATION_DIMS" in errors[0]
+
+
+@pytest.mark.parametrize("current,history,refused", [
+    ("json", "jsonb", "asset_declaration"),
+    ("jsonb", "json", "asset_declaration_history")])
+async def test_a_json_authority_column_exits_naming_the_table_and_the_fix(
+        pool, caplog, current, history, refused):
+    await _own_tables(pool, current, history)
+    with caplog.at_level(logging.ERROR, logger="projector"):
+        with pytest.raises(SystemExit) as exc:
+            await main.check_declaration_history_table(_Cfg(), pool)
+    assert exc.value.code == 1
+    errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+    assert len(errors) == 1
+    assert f"table {refused} has column authority of type json " in errors[0]
+    assert "change the column's type to jsonb" in errors[0]
+    assert "or unset PROJECTOR_DECLARATION_DIMS" in errors[0]
+
+
+async def test_a_domain_over_jsonb_is_refused_on_purpose(pool, caplog):
+    # The refusal is on purpose and stricter than storage needs: a domain over
+    # jsonb stores the same values, but the catalog names the domain, the check
+    # asks for the built-in type, and the migration never makes a domain.
+    # The domain lives in the fixture's own schema, dropped with it.
+    async with pool._pool.acquire() as conn:
+        await conn.execute("CREATE DOMAIN authority_dom AS jsonb")
+    await _own_tables(pool, "authority_dom", "jsonb")
+    found = await pool.column_type("asset_declaration", "authority")
+    assert found.endswith("authority_dom")
+    with caplog.at_level(logging.ERROR, logger="projector"):
+        with pytest.raises(SystemExit) as exc:
+            await main.check_declaration_history_table(_Cfg(), pool)
+    assert exc.value.code == 1
+    errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+    assert len(errors) == 1
+    assert f"table asset_declaration has column authority of type {found} " in errors[0]
+    assert "change the column's type to jsonb" in errors[0]
 
 
 async def test_column_type_names_the_type_or_is_none(pool):
     assert await pool.column_type("asset_declaration", "authority") == "jsonb"
     await _own_tables(pool, "text", "jsonb")
     assert await pool.column_type("asset_declaration", "authority") == "text"
+    await _own_tables(pool, "json", "jsonb")
+    assert await pool.column_type("asset_declaration", "authority") == "json"
     assert await pool.column_type("asset_declaration", "no_such_column") is None
     assert await pool.column_type("no_such_table_here", "authority") is None
+
+
+async def test_main_exits_on_a_text_authority_column_before_any_consumer(pool, monkeypatch, caplog):
+    await _own_tables(pool, "text", "jsonb")
+    async with pool._pool.acquire() as conn:
+        schema = await conn.fetchval("SELECT current_schema()")
+    dsn = f"{DSN}{'&' if '?' in DSN else '?'}search_path={schema}"
+    built = []
+
+    class Settings:
+        postgres_retry_base_seconds = 1
+        postgres_retry_max_seconds = 1
+
+    cfg = _Cfg()
+    cfg.edge_assignment = None
+    cfg.settings = Settings()
+
+    class FakeWorker:
+        def __init__(self, mapping, pool):
+            built.append(mapping)
+            raise AssertionError("a consumer was built")
+
+    async def fake_load_declared_load(p):
+        built.append("load_declared_load")
+
+    monkeypatch.setattr(main, "load_config", lambda: cfg)
+    monkeypatch.setattr(main, "configure_edge_assignment", lambda c: None)
+    monkeypatch.setattr(main, "start_metrics_server", lambda: 0)
+    monkeypatch.setattr(main, "store_dsn_from_env", lambda: dsn)
+    monkeypatch.setattr(main, "load_declared_load", fake_load_declared_load)
+    monkeypatch.setattr(main, "ConsumerWorker", FakeWorker)
+    with caplog.at_level(logging.ERROR, logger="projector"):
+        with pytest.raises(SystemExit) as exc:
+            await main.main()
+    assert exc.value.code == 1
+    errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+    assert len(errors) == 1
+    assert "table asset_declaration has column authority of type text" in errors[0]
+    assert built == []
 
 
 @pytest.mark.parametrize("current,history,lacking", [

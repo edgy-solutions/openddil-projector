@@ -476,7 +476,9 @@ async def check_declaration_history_table(config: Config, pool: Any) -> None:
     history table in the same statement; without the table each write fails,
     is logged and skipped, and every declaration would be dropped. The same
     holds for the authority column on asset_declaration and the history table,
-    which must exist and be of type jsonb. Gate off or the handler unmapped:
+    which must exist and be of type jsonb; a column of any other type, a
+    domain over jsonb included, is refused, and the fix is a type change, not
+    the migration. Gate off or the handler unmapped:
     no query is made.
     """
     if not asset_declaration.DECLARATION_DIMS:
@@ -502,9 +504,10 @@ async def check_declaration_history_table(config: Config, pool: Any) -> None:
         if found != "jsonb":
             log.error(
                 "table %s has column authority of type %s but "
-                "PROJECTOR_DECLARATION_DIMS=1 needs it to be jsonb: apply the "
-                "schema migration that adds it, or unset "
-                "PROJECTOR_DECLARATION_DIMS", name, found)
+                "PROJECTOR_DECLARATION_DIMS=1 needs it to be jsonb: change "
+                "the column's type to jsonb (the schema migration adds the "
+                "column only when it is absent and leaves an existing one as "
+                "it is), or unset PROJECTOR_DECLARATION_DIMS", name, found)
             sys.exit(1)
 
 

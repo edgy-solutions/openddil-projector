@@ -139,6 +139,28 @@ async def test_gate_off_or_unmapped_makes_no_column_call(monkeypatch):
     assert pool.column_calls == []
 
 
+async def test_wrong_type_line_says_to_change_the_type_not_to_apply_the_migration(monkeypatch, caplog):
+    monkeypatch.setattr(asset_declaration, "DECLARATION_DIMS", True)
+    pool = FakePool(True, types={"asset_declaration": "text"})
+    with caplog.at_level(logging.ERROR, logger="projector"):
+        with pytest.raises(SystemExit):
+            await main.check_declaration_history_table(_config("asset_declaration"), pool)
+    msg = " ".join(r.getMessage() for r in caplog.records)
+    assert "change the column's type to jsonb" in msg
+    assert "or unset PROJECTOR_DECLARATION_DIMS" in msg
+    assert "apply the schema migration" not in msg
+
+
+async def test_missing_column_line_still_says_to_apply_the_migration(monkeypatch, caplog):
+    monkeypatch.setattr(asset_declaration, "DECLARATION_DIMS", True)
+    pool = FakePool(True, columns={"asset_declaration"})
+    with caplog.at_level(logging.ERROR, logger="projector"):
+        with pytest.raises(SystemExit):
+            await main.check_declaration_history_table(_config("asset_declaration"), pool)
+    msg = " ".join(r.getMessage() for r in caplog.records)
+    assert "apply the schema migration that adds it" in msg
+
+
 # --- main() ordering: the check runs before any consumer is built or run ---
 
 class _Stop(Exception):
@@ -146,8 +168,8 @@ class _Stop(Exception):
 
 
 class _MainPool(FakePool):
-    def __init__(self, events, exists=True, columns=True):
-        super().__init__(exists, columns)
+    def __init__(self, events, exists=True, columns=True, types=None):
+        super().__init__(exists, columns, types)
         self.events = events
 
     async def connect(self):
@@ -166,7 +188,7 @@ class _MainPool(FakePool):
         return await super().column_type(table, column)
 
 
-def _drive_main(monkeypatch, *, exists=True, columns=True):
+def _drive_main(monkeypatch, *, exists=True, columns=True, types=None):
     """Patch everything main() touches before the consumers; return the event list."""
     events = []
 
@@ -195,7 +217,7 @@ def _drive_main(monkeypatch, *, exists=True, columns=True):
     monkeypatch.setattr(main, "start_metrics_server", lambda: 0)
     monkeypatch.setattr(main, "store_dsn_from_env", lambda: "fake-dsn")
     monkeypatch.setattr(main, "PostgresPool",
-                        lambda *a, **k: _MainPool(events, exists, columns))
+                        lambda *a, **k: _MainPool(events, exists, columns, types))
     monkeypatch.setattr(main, "load_declared_load", fake_load_declared_load)
     monkeypatch.setattr(main, "ConsumerWorker", FakeWorker)
     return events
@@ -230,3 +252,13 @@ async def test_main_check_queries_precede_first_consumer_construction(monkeypatc
     assert "table_exists" in events[:first]
     assert "column_exists" in events[:first]
     assert "column_type" in events[:first]
+
+
+async def test_main_authority_column_wrong_type_exits_before_any_consumer(monkeypatch):
+    events = _drive_main(monkeypatch, types={"asset_declaration": "text"})
+    with pytest.raises(SystemExit) as exc:
+        await main.main()
+    assert exc.value.code == 1
+    assert "column_type" in events
+    assert "worker_constructed" not in events
+    assert "worker_run" not in events
