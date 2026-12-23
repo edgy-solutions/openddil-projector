@@ -67,6 +67,7 @@ Environment variables:
 | `PROJECTOR_CONFIG` | `/app/src/config/projector_config.yaml` | Config file path |
 | `PROJECTOR_DECLARATION_DIMS` | unset (off) | `1` carries `dims` and `declared_under` on asset_declaration rows |
 | `PROJECTOR_LABEL_APPEND` | unset (off) | `1` makes the labelled append (element band events) copy `label_key` and `label` from the tier record; needs the store migration that adds them to `tactical_events` |
+| `PROJECTOR_LABEL_STICKY` | unset (off) | `1` makes a window upsert keep the stored `label_key` and `label` on conflict unless `originator_nation` changes (a change clears both); read at import, so a flip needs a restart; needs the store migration that adds those columns to the window table |
 | `METRICS_PORT` | `8084` | Prometheus port |
 | `RATE_LIMIT_PER_SEC` | `10` | Per-asset UPSERT coalescing threshold |
 | `LOG_LEVEL` | `INFO` | Log level |
