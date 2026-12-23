@@ -176,6 +176,14 @@ LINK_STATUS_PASS_FAILURES = Counter(
     "projector_link_status_pass_failures_total",
     "link_status write passes by the link monitor that raised outside the write",
 )
+# A link's row that could not be built, planned or recorded in a write pass;
+# that link is skipped for the pass and the others are still written. The
+# label is a configured expected link id, so the set is bounded.
+LINK_STATUS_ROW_FAILURES = Counter(
+    "projector_link_status_row_failures_total",
+    "link_status rows skipped by the link monitor because the row failed, by link",
+    ["link_id"],
+)
 # What the link monitor's consumer dropped or failed on. kind: message (a
 # consumer error message), ingest (an exception while taking one heartbeat) or
 # consumer (an exception in the consume loop, such as opening the consumer).

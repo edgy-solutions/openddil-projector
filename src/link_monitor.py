@@ -37,6 +37,7 @@ hides unreachability).
 from __future__ import annotations
 
 import asyncio
+import copy
 import logging
 import os
 from dataclasses import asdict, dataclass, replace
@@ -54,6 +55,7 @@ from metrics import (
     LINK_HEARTBEATS_REJECTED,
     LINK_HEARTBEAT_CONSUME_ERRORS,
     LINK_STATUS_PASS_FAILURES,
+    LINK_STATUS_ROW_FAILURES,
     LINK_STATUS_WRITE_FAILURES,
 )
 from persistence import PostgresPool, Write
@@ -409,17 +411,41 @@ class LinkState:
         if tracker is None:
             LINK_HEARTBEATS_REJECTED.labels(reason="unexpected").inc()
             return
-        LINK_HEARTBEATS_RECEIVED.labels(link_id=hb.link_id).inc()
-        # An unset emitted_at decodes to the epoch; treat it as absent.
-        age_s = None if hb.emitted_at.timestamp() <= 0 else (self._wall_clock() - hb.emitted_at).total_seconds()
-        tracker.on_arrival(now_mono, age_s)
-        self._last[hb.link_id] = LastSeen(now_mono, hb.emitted_at, hb.traffic, hb.bridge_lag, self._wall_clock())
-        self._observe_band(hb.link_id, hb.traffic, now_mono)
-        outcome = self._gaps[hb.link_id].observe(hb.seq, hb.boot_id, hb.bridge_lag, now_mono)
+        link_id = hb.link_id
+        # All or nothing: keep this link's entries as they are, run every step,
+        # and put them back if any step raises. The counters move last.
+        missing = object()
+        saved = (
+            copy.deepcopy(tracker), copy.deepcopy(self._gaps[link_id]),
+            {
+                name: d.get(link_id, missing)
+                for name, d in (
+                    ("_last", self._last), ("_lag", self._lag),
+                    ("_held", self._held), ("_candidate", self._candidate),
+                )
+            },
+        )
+        try:
+            # An unset emitted_at decodes to the epoch; treat it as absent.
+            age_s = None if hb.emitted_at.timestamp() <= 0 else (self._wall_clock() - hb.emitted_at).total_seconds()
+            tracker.on_arrival(now_mono, age_s)
+            self._last[link_id] = LastSeen(now_mono, hb.emitted_at, hb.traffic, hb.bridge_lag, self._wall_clock())
+            self._observe_band(link_id, hb.traffic, now_mono)
+            outcome = self._gaps[link_id].observe(hb.seq, hb.boot_id, hb.bridge_lag, now_mono)
+            self._observe_backlog(link_id, hb.bridge_lag, now_mono)
+        except BaseException:
+            self._trackers[link_id], self._gaps[link_id] = saved[0], saved[1]
+            for name, old in saved[2].items():
+                d = getattr(self, name)
+                if old is missing:
+                    d.pop(link_id, None)
+                else:
+                    d[link_id] = old
+            raise
+        LINK_HEARTBEATS_RECEIVED.labels(link_id=link_id).inc()
         # An older library returns None: nothing to count.
         if outcome is not None and outcome != "stored":
-            LINK_HEARTBEATS_NOT_COUNTED.labels(link_id=hb.link_id, reason=str(outcome)).inc()
-        self._observe_backlog(hb.link_id, hb.bridge_lag, now_mono)
+            LINK_HEARTBEATS_NOT_COUNTED.labels(link_id=link_id, reason=str(outcome)).inc()
 
     def _observe_backlog(self, link_id: str, lag: int, now_mono: float) -> None:
         """Track since when bridge_lag has been rising strictly from one
@@ -459,19 +485,23 @@ class LinkState:
         self._prev_state[link_id] = decision.state
         return decision, loss
 
+    def row_for(self, link_id: str, now_mono: float) -> Write:
+        last = self._last.get(link_id)
+        declared = link_id in self._declared
+        band = self._held_band(link_id, now_mono)
+        state = classify(self._trackers[link_id].reach(now_mono), band, declared)
+        decision, loss = self._decide(link_id, band, now_mono)
+        view = ViewFields(
+            self._parent_id, decision.state, decision.reason, loss, asdict(self._th),
+        )
+        return build_row(link_id, state, last, declared, now_mono, band, view)
+
     def rows(self, now_mono: float) -> list[Write]:
-        out = []
-        for link_id in self._expected:
-            last = self._last.get(link_id)
-            declared = link_id in self._declared
-            band = self._held_band(link_id, now_mono)
-            state = classify(self._trackers[link_id].reach(now_mono), band, declared)
-            decision, loss = self._decide(link_id, band, now_mono)
-            view = ViewFields(
-                self._parent_id, decision.state, decision.reason, loss, asdict(self._th),
-            )
-            out.append(build_row(link_id, state, last, declared, now_mono, band, view))
-        return out
+        return [self.row_for(link_id, now_mono) for link_id in self._expected]
+
+    @property
+    def expected(self) -> list[str]:
+        return list(self._expected)
 
 
 # The liveness columns an unchanged link row refreshes. The link view's own
@@ -579,31 +609,37 @@ async def _consume(state: LinkState) -> None:
             raise
         except Exception as exc:  # noqa: BLE001 - keep trying; rows go stale meanwhile
             LINK_HEARTBEAT_CONSUME_ERRORS.labels(kind="consumer").inc()
-            log.warning("link-heartbeat consumer: %s", exc)
+            log.warning("link-heartbeat consumer: %s", type(exc).__name__)
             await asyncio.sleep(2)
 
 
 async def _upsert_pass(state: LinkState, planner: LinkWritePlanner, pool: PostgresPool, now: float) -> None:
     """One write pass. A write that raises is counted as a write failure and
-    the pass goes on; any other exception (rows, plan, record) is counted as a
+    the pass goes on; a link whose row cannot be built, planned or recorded is
+    counted by link and skipped; any other exception (rows, plan, record) is counted as a
     pass failure and logged by class name only, so the loop reaches the next
     pass."""
     try:
-        for built in state.rows(now):
-            planned = planner.plan(built, now)
-            if planned is None:
-                continue
-            kind, write = planned
+        for link_id in state.expected:
             try:
-                result = await pool.execute(write)
-            except Exception as exc:  # noqa: BLE001 - never let the monitor crash
-                LINK_STATUS_WRITE_FAILURES.inc()
-                log.warning("link_status write failed: %s", type(exc).__name__)
-                continue
-            if kind == "heartbeat" and result == 0:
-                planner.forget(built.row["id"])
-            else:
-                planner.record(built, kind, now)
+                built = state.row_for(link_id, now)
+                planned = planner.plan(built, now)
+                if planned is None:
+                    continue
+                kind, write = planned
+                try:
+                    result = await pool.execute(write)
+                except Exception as exc:  # noqa: BLE001 - never let the monitor crash
+                    LINK_STATUS_WRITE_FAILURES.inc()
+                    log.warning("link_status write failed: %s", type(exc).__name__)
+                    continue
+                if kind == "heartbeat" and result == 0:
+                    planner.forget(built.row["id"])
+                else:
+                    planner.record(built, kind, now)
+            except Exception as exc:  # noqa: BLE001 - one bad row must not stop the others
+                LINK_STATUS_ROW_FAILURES.labels(link_id=link_id).inc()
+                log.warning("link_status row skipped: link=%s %s", link_id, type(exc).__name__)
     except Exception as exc:  # noqa: BLE001 - one bad pass must not end the writer
         LINK_STATUS_PASS_FAILURES.inc()
         log.warning("link_status pass failed: %s", type(exc).__name__)
