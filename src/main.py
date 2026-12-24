@@ -191,7 +191,7 @@ class ConsumerWorker:
                 await self._handler(key, decoded, self._pool)
             except Exception as exc:  # noqa: BLE001 - handler bug must not crash consumer
                 log.error("custom handler %s raised on %s: %s",
-                          self.mapping.handler, topic, exc)
+                          self.mapping.handler, topic, type(exc).__name__)
                 DECODE_ERRORS.labels(topic=topic, reason="handler_exception").inc()
             return
 
@@ -199,7 +199,7 @@ class ConsumerWorker:
             write = self._handler(key, decoded)
         except Exception as exc:  # noqa: BLE001 - handler bug must not crash consumer
             log.error("handler %s raised on %s: %s",
-                      self.mapping.handler, topic, exc)
+                      self.mapping.handler, topic, type(exc).__name__)
             DECODE_ERRORS.labels(topic=topic, reason="handler_exception").inc()
             return
 
