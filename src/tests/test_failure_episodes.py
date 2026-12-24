@@ -25,7 +25,8 @@ from config import NEVER_PRUNED_TABLES, Mapping, load_config
 from handlers import get_handler
 import handlers.base as base_mod
 from handlers.base import refused_rows
-from handlers.failure_episodes import body_sha256, handle
+import handlers.failure_episodes as fe_mod
+from handlers.failure_episodes import _ns_to_dt, body_sha256, handle
 from handlers.failure_episodes_withheld import handle as handle_withheld
 from main import build_prune_targets
 from metrics import FAILURE_EPISODE_WRITES
@@ -758,6 +759,120 @@ async def test_real_pool_withheld_upsert_retries_and_binds_body_as_json():
     assert conn.calls == 2 and seen[0][3] == '{"a": 1}'
 
 
+# -- bad values: refused, logged by shape, never by value ---------------------
+
+MARK = "MARKER-51c9"
+HUGE_NS = [10**21, 10**25, 10**30]  # 2**63 ns is year 2262, still a valid time
+
+
+async def _refused_with(record: dict, monkeypatch, caplog):
+    """Run the handler; return (pool, [(reason, detail)], log text)."""
+    base_mod._refuse_last_warn.clear()  # the refusal log is rate-limited
+    seen: list[tuple[str, str]] = []
+    real = fe_mod.refuse_row
+
+    def spy(label, reason, detail=""):
+        seen.append((reason, detail))
+        real(label, reason, detail)
+
+    monkeypatch.setattr(fe_mod, "refuse_row", spy)
+    p = FakePool()
+    with caplog.at_level(logging.DEBUG):
+        await handle("k", record, p)
+    text = " ".join(r.getMessage() + " " + str(r.args) for r in caplog.records)
+    return p, seen, text
+
+
+def _assert_refused_clean(p, seen, text, reason):
+    assert p.inserts == 0 and not p.rows
+    assert len(p.withheld) == 1
+    assert next(iter(p.withheld.values()))["reason"] == reason
+    assert [r for r, _ in seen] == [reason]
+    assert MARK not in text
+    assert all(MARK not in d for _, d in seen)
+
+
+@pytest.mark.parametrize("value", HUGE_NS)
+def test_ns_to_dt_is_none_for_a_time_no_datetime_can_hold(value):
+    assert _ns_to_dt(value) is None
+    assert _ns_to_dt(1700000100123456789) == datetime(
+        2023, 11, 14, 22, 15, 0, 123456, tzinfo=timezone.utc)
+
+
+@pytest.mark.parametrize("value", HUGE_NS)
+@pytest.mark.parametrize("field, reason", [
+    ("detected_at_ns", "missing_detected_at"),
+    ("cleared_at_ns", "missing_cleared_at"),
+])
+async def test_overflowing_time_is_refused_not_raised(field, reason, value,
+                                                      monkeypatch, caplog):
+    r = golden()
+    r[field] = value
+    p, seen, text = await _refused_with(r, monkeypatch, caplog)
+    _assert_refused_clean(p, seen, text, reason)
+
+
+@pytest.mark.parametrize("value", HUGE_NS)
+async def test_withheld_topic_record_with_an_overflowing_time_does_not_raise(value):
+    g = withheld_golden()
+    g["detected_at_ns"] = value
+    p = FakePool()
+    await handle_withheld("k", g, p)
+    assert len(p.withheld) == 1
+    assert next(iter(p.withheld.values()))["detected_at"] is None
+
+
+@pytest.mark.parametrize("value", [MARK, {"a": MARK}, 7, 7.5, True])
+async def test_non_list_releasable_to_is_refused_by_shape(value, monkeypatch, caplog):
+    r = golden()
+    r["releasable_to"] = value
+    p, seen, text = await _refused_with(r, monkeypatch, caplog)
+    _assert_refused_clean(p, seen, text, "bad_releasable_to")
+    assert seen[0][1].endswith(f"releasable_to is {type(value).__name__}")
+    assert "ep-t-0001" in seen[0][1]
+
+
+@pytest.mark.parametrize("value", [
+    {"a": MARK}, [MARK], 12345, None, "", "  ", 1.5, True,
+])
+async def test_bad_episode_id_is_refused_by_shape(value, monkeypatch, caplog):
+    r = golden()
+    r["episode_id"] = value
+    p, seen, text = await _refused_with(r, monkeypatch, caplog)
+    _assert_refused_clean(p, seen, text, "missing_episode_id")
+    assert seen[0][1] == f"episode_id is {type(value).__name__}"
+    assert f"episode_id is {type(value).__name__}" in text
+    assert "12345" not in text
+
+
+@pytest.mark.parametrize("members, kind", [
+    ([""], "str"),
+    (["  "], "str"),
+    ([1], "int"),
+    ([None], "NoneType"),
+    ([["USA"]], "list"),
+    (["USA", 5], "int"),
+    (["USA", {"x": MARK}], "dict"),
+    ([MARK, ""], "str"),
+])
+async def test_bad_releasable_to_member_is_refused_by_type(members, kind,
+                                                           monkeypatch, caplog):
+    r = golden()
+    r["releasable_to"] = members
+    p, seen, text = await _refused_with(r, monkeypatch, caplog)
+    _assert_refused_clean(p, seen, text, "bad_releasable_to")
+    assert seen[0][1].endswith(f"a releasable_to member is {kind}")
+
+
+@pytest.mark.parametrize("members", [["USA", "GBR"], ["GBR", "USA", "USA"], ["usa", "Gbr"], []])
+async def test_valid_releasable_to_is_stored_as_given(members):
+    r = golden()
+    r["releasable_to"] = members
+    row = await written(r)
+    assert row["releasable_to"] == members
+
+
+
 # -- the withheld topic ----------------------------------------------------
 
 def withheld_golden() -> dict:
@@ -1080,3 +1195,24 @@ async def test_no_policy_with_lowercase_nation_still_inserts_unkeyed():
     row = next(iter(p.rows.values()))
     assert row["label_key"] is None and row["label"] is None
     assert outcome_count("withheld") == w0
+
+
+async def test_real_pg_refused_member_writes_no_episode_row(pool):
+    r = golden()
+    r["releasable_to"] = ["USA", 5]
+    await handle("k", r, pool)
+    assert await _count(pool) == 0
+    async with pool._pool.acquire() as conn:
+        rows = await conn.fetch('SELECT * FROM "failure_episodes_withheld"')
+    assert [(w["stage"], w["reason"]) for w in rows] == [("projector", "bad_releasable_to")]
+
+
+async def test_real_pg_overflowing_time_is_withheld_with_a_null_time(pool):
+    r = golden()
+    r["detected_at_ns"] = 10**30
+    await handle("k", r, pool)
+    assert await _count(pool) == 0
+    async with pool._pool.acquire() as conn:
+        rows = await conn.fetch('SELECT * FROM "failure_episodes_withheld"')
+    assert [(w["stage"], w["reason"], w["detected_at"]) for w in rows] == [
+        ("projector", "missing_detected_at", None)]

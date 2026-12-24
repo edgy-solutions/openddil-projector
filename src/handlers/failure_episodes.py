@@ -54,10 +54,14 @@ def body_sha256(decoded: Any) -> str:
 
 def _ns_to_dt(value: Any) -> datetime | None:
     """Integer ns since the epoch -> UTC datetime, microsecond precision
-    (integer arithmetic, truncating: same record, same key). None if unset."""
+    (integer arithmetic, truncating: same record, same key). None if unset,
+    or if no datetime can hold the value."""
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         return None
-    return _EPOCH + timedelta(microseconds=value // 1000)
+    try:
+        return _EPOCH + timedelta(microseconds=value // 1000)
+    except OverflowError:
+        return None
 
 
 def _nonempty_str(value: Any) -> bool:
@@ -115,10 +119,11 @@ async def _refuse(pool: PostgresPool, decoded: dict[str, Any], reason: str,
 
 async def handle(key: str, decoded: dict[str, Any], pool: PostgresPool) -> None:
     episode_id = decoded.get("episode_id")
-    ep = f"episode_id={episode_id!r}"
     if not _nonempty_str(episode_id):
-        await _refuse(pool, decoded, "missing_episode_id", ep)
+        await _refuse(pool, decoded, "missing_episode_id",
+                      f"episode_id is {type(episode_id).__name__}")
         return
+    ep = f"episode_id={episode_id!r}"
     detected_at = _ns_to_dt(decoded.get("detected_at_ns"))
     if detected_at is None:
         await _refuse(pool, decoded, "missing_detected_at", ep)
@@ -139,8 +144,14 @@ async def handle(key: str, decoded: dict[str, Any], pool: PostgresPool) -> None:
         return
     if not isinstance(releasable, list):
         await _refuse(pool, decoded, "bad_releasable_to",
-                      f"releasable_to={releasable!r}")
+                      f"{ep} releasable_to is {type(releasable).__name__}")
         return
+    for member in releasable:
+        if not _nonempty_str(member):
+            await _refuse(pool, decoded, "bad_releasable_to",
+                          f"{ep} a releasable_to member is "
+                          f"{type(member).__name__}")
+            return
     extra: dict[str, Any] = {}
     for field in ("condition_ref", "usage_at_open", "usage_at_close"):
         if field in decoded:
@@ -182,7 +193,7 @@ async def handle(key: str, decoded: dict[str, Any], pool: PostgresPool) -> None:
         "baseline_id": decoded.get("baseline_id") or "",
         "mod_compliance": decoded.get("mod_compliance") or [],
         "originator_nation": decoded["originator_nation"],
-        "releasable_to": [str(r) for r in releasable],
+        "releasable_to": list(releasable),
         "label_key": label_key,
         "label": label,
         "edge_id": decoded.get("edge_id") or "",
