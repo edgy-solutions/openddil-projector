@@ -582,7 +582,8 @@ class PostgresPool:
     def build_indicator_advance_sql() -> str:
         """UPDATE of an open span: only count, closed_at, body_sha256 and
         updated_at, and only when the identity is equal, the stored span is
-        open, the record differs and its count is not below the stored one.
+        open, the record differs, and its count is above the stored one, or
+        it closes the span with a count not below the stored one.
         Parameters $1..$10 as above, then $11 body_sha256, $12 count,
         $13 closed_at, $14 updated_at. Pure."""
         return ('UPDATE "indicators" SET "count" = $12::bigint, '
@@ -592,7 +593,8 @@ class PostgresPool:
                 'AND "opened_at" = $2::timestamptz '
                 'AND "closed_at" IS NULL '
                 'AND "body_sha256" <> $11::text '
-                'AND $12::bigint >= "count" AND '
+                'AND ($12::bigint > "count" OR ($13::timestamptz IS NOT NULL '
+                'AND $12::bigint >= "count")) AND '
                 + PostgresPool._INDICATOR_IDENTITY_SQL)
 
     @staticmethod

@@ -14,9 +14,11 @@ closed span never changes. The identity of a span is: detector, asset_id,
 source, owning_tier, both sides, originator_nation and releasable_to. For the
 same key:
   - not stored yet: `inserted`;
-  - stored open, same identity, a different record, a `count` not below the
-    stored one: the row advances (`advanced`) or closes (`closed`); only
-    count, closed_at, body_sha256 and updated_at are set;
+  - stored open, same identity, an open record with a `count` above the
+    stored one: the row advances (`advanced`);
+  - stored open, same identity, a record that closes it with a `count` not
+    below the stored one: the row closes (`closed`);
+    in both, only count, closed_at, body_sha256 and updated_at are set;
   - the same body hash as stored: `duplicate`;
   - same identity, an open record whose `count` is not above the stored
     one: `stale` (an earlier state delivered again; the stored row is kept);
@@ -24,8 +26,13 @@ same key:
 The same indicator_id with a later opened_at is a new span.
 
 A record this handler refuses (any reason) or cannot write (write_error) is
-kept in indicators_withheld with stage `projector`, never dropped (ADR-0053
-section 4). A time too large for a datetime is refused like a missing one.
+kept in indicators_withheld with stage `projector` (ADR-0053 section 4).
+Three kinds of record are not kept, because the handler raises on them and
+its caller drops the record: one that is not a JSON object; one that holds
+text no UTF-8 encoding exists for (a lone surrogate); and one that holds a
+number the store's JSON type refuses (NaN or an infinity), which can be
+neither written nor withheld. Every member of `releasable_to` must be a
+nonempty string. A time too large for a datetime is refused like a missing one.
 Two sides are identical when they are equal as JSON values (1 and 1.0 are
 equal; true and 1 are not). Refusal log lines name the indicator id, the key that failed and
 the type of a bad value, never a value, a side's content or a subject.
@@ -239,6 +246,11 @@ async def handle(key: str, decoded: dict[str, Any], pool: PostgresPool) -> None:
         await _refuse(pool, decoded, "bad_releasable_to",
                       f"{ind} {_bad('releasable_to', releasable)}")
         return
+    for member in releasable:
+        if not _nonempty_str(member):
+            await _refuse(pool, decoded, "bad_releasable_to",
+                          f"{ind} {_bad('a releasable_to member', member)}")
+            return
     # lk1 key and body, compiled at write, as the failure-episodes handler
     # does: a policy or label that will not compile is withheld with its
     # reason, never written with NULL label columns.
@@ -265,7 +277,7 @@ async def handle(key: str, decoded: dict[str, Any], pool: PostgresPool) -> None:
         "closed_at": closed_at,
         "count": count,
         "originator_nation": decoded["originator_nation"],
-        "releasable_to": [str(r) for r in releasable],
+        "releasable_to": list(releasable),
         "label_key": label_key,
         "label": label,
         "body_sha256": body_sha256(decoded),

@@ -14,6 +14,8 @@ import json
 import logging
 import os
 import re
+import subprocess
+import sys
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -267,6 +269,11 @@ REFUSALS = [
     (_del("releasable_to"), "missing_releasable_to"),
     (_set("releasable_to", None), "missing_releasable_to"),
     (_set("releasable_to", "BDR"), "bad_releasable_to"),
+    (_set("releasable_to", ["BDR", 7]), "bad_releasable_to"),
+    (_set("releasable_to", ["BDR", ""]), "bad_releasable_to"),
+    (_set("releasable_to", [None]), "bad_releasable_to"),
+    (_set("releasable_to", [["BDR"]]), "bad_releasable_to"),
+    (_set("releasable_to", [True]), "bad_releasable_to"),
 ]
 
 
@@ -541,10 +548,20 @@ async def test_each_outcome_is_counted_once(outcome):
 
 
 def test_all_seven_outcomes_are_present_from_startup():
-    from prometheus_client import REGISTRY
-    for o in OUTCOMES:
-        assert REGISTRY.get_sample_value(
-            "projector_indicator_writes_total", {"outcome": o}) is not None, o
+    # A fresh interpreter: in this one, other tests have already counted.
+    code = (
+        "import metrics\n"
+        "from prometheus_client import REGISTRY\n"
+        "for m in REGISTRY.collect():\n"
+        "    for s in m.samples:\n"
+        "        if s.name == 'projector_indicator_writes_total':\n"
+        "            print(s.labels['outcome'], s.value)\n")
+    done = subprocess.run(
+        [sys.executable, "-c", code], cwd=Path(__file__).parent.parent,
+        capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr[-400:]
+    seen = dict(line.split() for line in done.stdout.splitlines())
+    assert seen == {o: "0.0" for o in OUTCOMES}
 
 
 async def test_conflict_warning_names_both_hashes_and_is_rate_limited(caplog):
@@ -609,7 +626,8 @@ def test_advance_sql_sets_exactly_four_columns_and_guards_the_rest():
     assert set_part.count(" = ") == 4
     assert '"closed_at" IS NULL' in where
     assert '"body_sha256" <>' in where
-    assert re.search(r'>= "count"', where)
+    assert ('($12::bigint > "count" OR ($13::timestamptz IS NOT NULL '
+            'AND $12::bigint >= "count"))') in where
     for c in ("indicator_id", "opened_at", *IDENTITY):
         assert f'"{c}"' in where, c
     assert '"asset_id" IS NOT DISTINCT FROM' in where
@@ -798,6 +816,67 @@ def test_shipped_config_maps_no_topic_to_the_indicators_handler_or_tables():
 
 # -- real Postgres (skipped locally, failed under CI when unset) -------------
 
+async def test_a_bad_releasable_to_member_is_named_by_type_not_value(caplog):
+    r = rec(releasable_to=["BDR", 4471])
+    p = FakePool()
+    with caplog.at_level(logging.WARNING):
+        base_mod._refuse_last_warn.clear()
+        await handle("k", r, p)
+    assert only_withheld(p)["reason"] == "bad_releasable_to"
+    text = caplog.text
+    assert "a releasable_to member is int" in text
+    assert "4471" not in text and "BDR" not in text
+
+
+async def test_releasable_to_is_stored_as_given():
+    row = await written(rec(releasable_to=["BDR", "CCC"]))
+    assert row["releasable_to"] == ["BDR", "CCC"]
+
+
+async def test_a_close_at_the_instant_of_opening_is_taken():
+    c = closed(rec(), after_s=0)
+    assert c["closed_at_ns"] == c["opened_at_ns"]
+    row = await written(c)
+    assert row["closed_at"] == row["opened_at"]
+
+
+# The next tests pin what the handler does today with a record it can neither
+# write nor withhold: it raises, and its caller drops the record. They state
+# what happens, not that it is wanted.
+
+
+@pytest.mark.parametrize("record", [[], "text", 7, None],
+                         ids=["list", "str", "int", "null"])
+async def test_pinned_a_record_that_is_not_an_object_raises_and_nothing_is_kept(record):
+    p = FakePool()
+    with pytest.raises(AttributeError):
+        await handle("k", record, p)
+    assert not p.writes and not p.withheld
+
+
+LONE = "\ud800"
+
+
+def _lone_and_refused(r):
+    r["asset_id"] = LONE
+    r["count"] = 0
+
+
+@pytest.mark.parametrize("mutate", [
+    _set("indicator_id", "ind-" + LONE),
+    _set("asset_id", LONE),
+    _set("left", side("tracks", {"x": LONE}, "observed")),
+    _lone_and_refused,
+], ids=["indicator_id", "asset_id", "side-value", "in-a-refused-record"])
+async def test_pinned_a_lone_surrogate_raises_and_nothing_is_kept(mutate):
+    r = rec()
+    mutate(r)
+    p = FakePool()
+    with pytest.raises(UnicodeEncodeError):
+        await handle("k", r, p)
+    assert not p.writes and not p.withheld
+
+
 DSN = os.environ.get("PROJECTOR_TEST_PG_DSN")
 MIGRATION_NAME = "20261224040000_indicators.sql"
 
@@ -959,6 +1038,56 @@ async def test_real_pg_an_earlier_count_is_stale_and_the_row_is_untouched(pool):
     before = await only_row(pool)
     assert await put(pool, rec(1, count=2)) == "stale"
     assert await only_row(pool) == before
+
+
+def _left_float(r):
+    r["left"]["value"] = {"x": 1.0}
+
+
+def _one_ns_later(r):
+    r["opened_at_ns"] += 1
+
+
+@pytest.mark.parametrize("change", [_left_float, _one_ns_later],
+                         ids=["1-as-1.0", "under-a-microsecond-later"])
+async def test_real_pg_an_equal_count_in_another_form_is_stale_and_the_row_is_untouched(
+        pool, change):
+    first = rec(1, count=3)
+    assert await put(pool, first) == "inserted"
+    before = await only_row(pool)
+    again = copy.deepcopy(first)
+    change(again)
+    assert fe_body_sha256(again) != fe_body_sha256(first)
+    assert await put(pool, again) == "stale"
+    assert await only_row(pool) == before
+
+
+async def test_real_pg_a_close_with_an_equal_count_closes_the_row(pool):
+    await put(pool, rec(1, count=3))
+    c = closed(rec(1), count=3)
+    assert await put(pool, c) == "closed"
+    row = await only_row(pool)
+    assert row["closed_at"] is not None and row["count"] == 3
+    assert row["body_sha256"] == fe_body_sha256(c)
+
+
+async def test_real_pg_a_close_at_the_instant_of_opening_is_stored(pool):
+    c = closed(rec(1), after_s=0)
+    assert await put(pool, c) == "inserted"
+    row = await only_row(pool)
+    assert row["closed_at"] == row["opened_at"]
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf")], ids=["nan", "inf"])
+async def test_real_pg_pinned_a_number_json_cannot_hold_raises_and_nothing_is_kept(
+        pool, bad):
+    r = rec(1)
+    r["left"]["value"] = {"x": bad}
+    with pytest.raises(PostgresWriteError):
+        await handle("k", r, pool)
+    assert await rows(pool) == []
+    async with pool._pool.acquire() as conn:
+        assert await conn.fetchval('SELECT count(*) FROM "indicators_withheld"') == 0
 
 
 async def test_real_pg_close_then_the_same_close_is_a_duplicate(pool):
