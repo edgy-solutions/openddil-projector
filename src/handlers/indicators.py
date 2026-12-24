@@ -129,9 +129,10 @@ def _note_conflict(indicator_id: str, stored: str, new: str) -> None:
     now = time.monotonic()
     last = _conflict_last_warn.get(indicator_id)
     if last is None or (now - last) >= _REFUSE_WARN_WINDOW_S:
-        log.warning("CONFLICT: indicator %s already stored with a different "
+        # The id is cut and quoted as in a refusal detail.
+        log.warning("CONFLICT: indicator %r already stored with a different "
                     "record (stored %.12s.. new %.12s..); stored row "
-                    "untouched", indicator_id, stored, new)
+                    "untouched", indicator_id[:64], stored, new)
         _conflict_last_warn[indicator_id] = now
 
 
@@ -289,7 +290,7 @@ async def handle(key: str, decoded: dict[str, Any], pool: PostgresPool) -> None:
     try:
         outcome = await pool.write_indicator(row)
     except PostgresWriteError:
-        log.error("indicator %s not written", indicator_id)
+        log.error("indicator %r not written", indicator_id[:64])
         await withhold(pool, decoded, "projector", "write_error",
                        indicator_id=indicator_id, detector=detector,
                        asset_id=row["asset_id"], source=row["source"],

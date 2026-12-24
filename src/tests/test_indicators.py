@@ -508,6 +508,50 @@ async def test_write_error_and_conflict_logs_hold_no_value(caplog):
         assert marker not in text
 
 
+LONG_ID_TAIL = "tail-past-the-cut"
+LONG_ID = "i" * 64 + LONG_ID_TAIL
+
+
+async def test_write_error_line_cuts_the_id_at_64_characters(caplog):
+    r = rec(23, indicator_id=LONG_ID)
+    p = FakePool()
+    p.raise_on_write = PostgresWriteError("refused")
+    with caplog.at_level(logging.DEBUG):
+        await handle("k", r, p)
+    lines = [x.getMessage() for x in caplog.records
+             if "not written" in x.getMessage()]
+    assert lines == [f"indicator {'i' * 64!r} not written"]
+    assert LONG_ID_TAIL not in caplog.text
+    # The withheld record still carries the whole id.
+    assert only_withheld(p)["indicator_id"] == LONG_ID
+
+
+async def test_conflict_line_cuts_the_id_at_64_characters(caplog):
+    r = rec(24, indicator_id=LONG_ID)
+    with caplog.at_level(logging.DEBUG):
+        await handle("k", r, FakePool(StoredHashOutcome("conflict", "ab" * 32)))
+    lines = [x.getMessage() for x in caplog.records
+             if "CONFLICT" in x.getMessage()]
+    assert len(lines) == 1
+    assert f"indicator {'i' * 64!r} already stored" in lines[0]
+    assert LONG_ID_TAIL not in caplog.text
+
+
+@pytest.mark.parametrize("outcome", ["write_error", "conflict"])
+async def test_an_id_with_a_line_break_stays_on_one_log_line(caplog, outcome):
+    r = rec(25, indicator_id="first\nsecond")
+    p = FakePool(StoredHashOutcome("conflict", "ab" * 32))
+    if outcome == "write_error":
+        p = FakePool()
+        p.raise_on_write = PostgresWriteError("refused")
+    with caplog.at_level(logging.DEBUG):
+        await handle("k", r, p)
+    lines = [x.getMessage() for x in caplog.records
+             if "not written" in x.getMessage() or "CONFLICT" in x.getMessage()]
+    assert len(lines) == 1
+    assert "\n" not in lines[0] and "first\\nsecond" in lines[0]
+
+
 async def test_refusal_fills_what_parses_and_defaults_the_rest():
     r = rec(originator_nation="")
     p = FakePool()
