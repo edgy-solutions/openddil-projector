@@ -17,7 +17,8 @@ from main import build_prune_targets
 CONFIG_YAML = Path(__file__).parent.parent / "config" / "projector_config.yaml"
 
 EXPECTED = {
-    "failure_episodes", "failure_episodes_withheld", "effector_launch",
+    "failure_episodes", "failure_episodes_withheld", "indicators",
+    "indicators_withheld", "effector_launch",
     "effector_resupply", "munition_track", "asset_declaration",
     "asset_correlation", "asset_fielding",
 }

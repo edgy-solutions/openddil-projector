@@ -35,6 +35,19 @@ FAILURE_EPISODE_WRITES = Counter(
 )
 for _outcome in ("inserted", "duplicate", "conflict", "withheld"):
     FAILURE_EPISODE_WRITES.labels(outcome=_outcome)
+# indicators writes (ADR-0053): one increment per record. `advanced` and
+# `closed` = an open span's count rose or it closed; `stale` = an earlier state
+# of a span delivered again; `conflict` = anything else that differs from the
+# stored span (the stored row is untouched); `withheld` = refused or
+# unwritable, kept in indicators_withheld.
+INDICATOR_WRITES = Counter(
+    "projector_indicator_writes_total",
+    "indicators records, by outcome",
+    ["outcome"],
+)
+for _outcome in ("inserted", "advanced", "closed", "duplicate", "stale",
+                 "conflict", "withheld"):
+    INDICATOR_WRITES.labels(outcome=_outcome)
 TOPIC_LAG = Gauge(
     "projector_topic_lag",
     "Consumer-group lag (high watermark - committed position), summed over partitions",
