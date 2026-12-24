@@ -11,9 +11,11 @@ Wire shape (JSON): `episode_id`, `detected_at_ns`, `asset_id`, `component`,
 `fault_code`, `cleared_at_ns`, `cleared_by`, `resolution`, `sources` [..],
 `baseline_id`, `mod_compliance` [..], `originator_nation`, `releasable_to`
 [..] ([] = released to no other nation), `edge_id`, `region_id`, and two
-optional keys, `condition_ref` and `usage_at_open`, each a JSON object stored
-as given (the handler does not look inside). Absent means nothing was frozen;
-a present value that is not an object (null included) is refused.
+optional keys, `condition_ref`, `usage_at_open` and `usage_at_close`, each a
+JSON object stored as given (the handler does not look inside).
+`usage_at_close` is the usage read when the episode closed. Absent means
+nothing was frozen (or, for `usage_at_close`, nothing was read); a present
+value that is not an object (null included) is refused.
 Kafka key = asset_id.
 
 A record this handler refuses (any reason) or cannot write (write_error) is
@@ -140,7 +142,7 @@ async def handle(key: str, decoded: dict[str, Any], pool: PostgresPool) -> None:
                       f"releasable_to={releasable!r}")
         return
     extra: dict[str, Any] = {}
-    for field in ("condition_ref", "usage_at_open"):
+    for field in ("condition_ref", "usage_at_open", "usage_at_close"):
         if field in decoded:
             value = decoded[field]
             if not isinstance(value, dict):

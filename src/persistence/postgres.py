@@ -450,7 +450,8 @@ class PostgresPool:
     # -- failure_episodes: first write wins (ADR-0051) -----------------------
 
     _FAILURE_EPISODE_JSONB = frozenset(
-        {"sources", "mod_compliance", "label", "condition_ref", "usage_at_open"})
+        {"sources", "mod_compliance", "label", "condition_ref", "usage_at_open",
+         "usage_at_close"})
 
     @staticmethod
     def build_failure_episode_insert_sql(columns: list[str]) -> str:
