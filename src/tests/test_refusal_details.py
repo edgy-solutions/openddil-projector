@@ -456,3 +456,251 @@ def test_main_unhashable_type_does_not_raise(monkeypatch, rec):
 def test_band_row_types_are_the_types_the_handler_labels_from_the_record():
     from handlers.tactical_events import RECORD_LABELLED_TYPES
     assert set(metrics.BAND_ROW_TYPES) == set(RECORD_LABELLED_TYPES)
+
+
+# -- tactical_events: empty subject --------------------------------------------
+
+def _refused_lines(caplog):
+    return [r.getMessage() for r in caplog.records
+            if "REFUSED row" in r.getMessage()]
+
+
+@pytest.mark.parametrize("subject", [None, "", 0, [], {}])
+def test_tactical_empty_subject_names_no_type_and_no_id(monkeypatch, rec,
+                                                        subject):
+    from handlers import tactical_events
+    rec.install(monkeypatch, tactical_events)
+    event = {"id": MARK, "source": "/openddil/faust-edge", "type": MARK2,
+             "time": "2026-11-07T03:00:00Z", "data": {}}
+    if subject is not None:
+        event["subject"] = subject
+    assert tactical_events.handle("", event) is None
+    rec.check("empty subject", absent=(MARK, MARK2),
+              present=("subject", _shape(subject), "key", _shape(""),
+                       "type", _shape(MARK2)))
+
+
+@pytest.mark.parametrize("word", ["openddil.element.band",
+                                  "openddil.element.bandcount"])
+def test_tactical_empty_subject_keeps_a_band_type_word(monkeypatch, rec, word):
+    from handlers import tactical_events
+    rec.install(monkeypatch, tactical_events)
+    event = {"id": MARK, "source": "/openddil/faust-edge", "type": word,
+             "time": "2026-11-07T03:00:00Z", "data": {}}
+    assert tactical_events.handle(None, event) is None
+    rec.check("empty subject", absent=(MARK,),
+              present=("subject", _shape(None), f"type: {word}"))
+
+
+@pytest.mark.parametrize("event_type", [
+    [MARK2], {MARK2: 1}, 7, "openddil.element.band " + MARK2])
+def test_tactical_empty_subject_gives_any_other_type_by_shape(
+        monkeypatch, rec, event_type):
+    from handlers import tactical_events
+    rec.install(monkeypatch, tactical_events)
+    event = {"id": NUM, "source": "/openddil/faust-edge", "type": event_type,
+             "time": "2026-11-07T03:00:00Z", "data": {}}
+    assert tactical_events.handle("", event) is None
+    rec.check("empty subject", absent=(MARK2, NUM),
+              present=(f"type: {_shape(event_type)}",))
+
+
+# -- asset_element_telemetry: the label refusal --------------------------------
+
+class _ElementPool:
+    def __init__(self, labels):
+        self.labels = labels
+        self.writes = []
+
+    async def fetch_asset_labels(self, asset_id):
+        return self.labels
+
+    async def fetch_element_state(self, asset_id):
+        return []
+
+    async def write_element_state(self, asset_write, rows, *,
+                                  restamp_labels=None):
+        self.writes.append((asset_write, rows))
+
+
+_ELEMENT_CFG = ('{"deadbands": {"CHIP": {"temp_c": 2.0, "load_pct": 10.0}},'
+                ' "bands": {"health": {"limits": [0.3, 0.7],'
+                ' "names": ["red", "amber", "green"], "hysteresis": 0.05}},'
+                ' "heartbeat_s": 60}')
+
+
+@pytest.fixture
+def element_handler():
+    from handlers import asset_element_telemetry as handler
+    handler.configure(_ELEMENT_CFG)
+    handler.reset_state()
+    yield handler
+    handler._config = None
+    handler.reset_state()
+
+
+def _element_snapshot(asset_id):
+    return {"asset_id": asset_id, "platform_variant": "v",
+            "profile_name": "p", "observed_at_ns": 1_000_000_000,
+            "operational": {"degraded": False},
+            "elements": [{"element_id": "C1", "layer_name": "CHIP",
+                          "health": 0.9, "temp_c": 50.0, "load_pct": 40.0,
+                          "tx_active": False, "rx_active": False}]}
+
+
+@pytest.mark.parametrize("labels,reason", [
+    (None, "no_label_record"), ({}, "label_record_unlabelled")])
+def test_element_label_refusal_names_no_asset_id(monkeypatch, rec,
+                                                 element_handler, labels,
+                                                 reason):
+    rec.install(monkeypatch, element_handler)
+    pool = _ElementPool(labels)
+    asyncio.run(element_handler.handle(MARK2, _element_snapshot(MARK), pool))
+    assert pool.writes == []
+    assert len(rec.calls) == 1
+    _label, got_reason, detail = rec.calls[0]
+    assert got_reason == reason
+    assert MARK not in detail and MARK2 not in detail
+    assert "asset_id" in detail and _shape(MARK) in detail
+    # Other lines of this handler may name the asset; the refusal line never.
+    lines = _refused_lines(rec.caplog)
+    assert len(lines) == 1
+    assert MARK not in lines[0] and MARK2 not in lines[0]
+
+
+def test_element_label_refusal_with_the_key_as_the_asset(monkeypatch, rec,
+                                                         element_handler):
+    rec.install(monkeypatch, element_handler)
+    snap = _element_snapshot(MARK)
+    del snap["asset_id"]
+    asyncio.run(element_handler.handle(MARK2, snap, _ElementPool(None)))
+    _label, _reason, detail = rec.calls[0]
+    assert MARK2 not in detail and _shape(MARK2) in detail
+    assert all(MARK2 not in line for line in _refused_lines(rec.caplog))
+
+
+# -- only the two band row types reach the band-rows label ---------------------
+
+class _Conn:
+    """Answers a labelled append as 'no record' and any other write as done."""
+
+    def __init__(self, log):
+        self.log = log
+
+    async def fetchrow(self, sql, *values):
+        self.log.append("fetchrow")
+        return (0, 0, 0)
+
+    async def execute(self, sql, *values):
+        self.log.append("execute")
+        return "INSERT 0 1"
+
+
+class _Acquire:
+    def __init__(self, log):
+        self.log = log
+
+    async def __aenter__(self):
+        return _Conn(self.log)
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+class _AsyncpgPool:
+    def __init__(self):
+        self.log = []
+
+    def acquire(self):
+        return _Acquire(self.log)
+
+
+def _store():
+    from persistence.postgres import PostgresPool
+    pool = PostgresPool("postgres://unused")
+    pool._pool = _AsyncpgPool()
+    return pool
+
+
+def _band_label_children():
+    return {tuple(k) for k in metrics.BAND_ROWS_REFUSED._metrics}
+
+
+_NOT_BAND_TYPES = [
+    "openddil.anomaly.detected", "openddil.element", "openddil.element.bands",
+    "openddil.element.band ", " openddil.element.band",
+    "OPENDDIL.ELEMENT.BAND", "openddil.element.bandcount.v2",
+    "openddil.element.band\n", MARK2, 7, ("openddil.element.band",)]
+
+
+@pytest.mark.parametrize("event_type", _NOT_BAND_TYPES)
+def test_no_other_event_type_gets_a_record_labelled_write(event_type):
+    from handlers import tactical_events
+    write = tactical_events.handle("asset-a", _event(event_type, MARK))
+    assert write is not None and write.labels_from_record is None
+
+
+@pytest.mark.parametrize("word", ["openddil.element.band",
+                                  "openddil.element.bandcount"])
+def test_each_band_type_gets_a_record_labelled_write(word):
+    from handlers import tactical_events
+    write = tactical_events.handle("asset-a", _event(word, MARK))
+    assert write.labels_from_record == MARK and write.row["type"] == word
+
+
+@pytest.mark.parametrize("event_type", _NOT_BAND_TYPES)
+def test_no_other_event_type_reaches_the_band_rows_label(event_type):
+    """The real handler and the real store over a connection that would
+    answer 'no record': the label keeps its pre-created children."""
+    before = _band_label_children()
+    upserts = metrics.UPSERTS.labels(table="tactical_events")._value.get()
+    store = _store()
+    asyncio.run(_worker(store)._persist(_Msg(_event(event_type, MARK))))
+    assert store._pool.log == ["execute"]
+    assert _band_label_children() == before
+    assert (metrics.UPSERTS.labels(table="tactical_events")._value.get()
+            == upserts + 1)
+
+
+@pytest.mark.parametrize("word", ["openddil.element.band",
+                                  "openddil.element.bandcount"])
+def test_a_band_type_reaches_the_band_rows_label(monkeypatch, rec, word):
+    rec.install(monkeypatch, main)
+    child = metrics.BAND_ROWS_REFUSED.labels(type=word,
+                                             reason="no_label_record")
+    before = child._value.get()
+    store = _store()
+    asyncio.run(_worker(store)._persist(_Msg(_event(word, MARK))))
+    assert store._pool.log == ["fetchrow"]
+    assert child._value.get() == before + 1
+    rec.check("no_label_record", absent=(MARK,), present=(word,))
+
+
+def test_the_store_gives_a_label_outcome_only_for_a_record_labelled_write():
+    from persistence.postgres import LABELLED_APPEND_OUTCOMES
+    store = _store()
+    plain = Write(table="tactical_events", mode="append", key_columns=["id"],
+                  row={"id": "ce-1", "type": MARK2, "subject": MARK})
+    assert asyncio.run(store.execute(plain)) is None
+    labelled = Write(table="tactical_events", mode="append",
+                     key_columns=["id"],
+                     row={"id": "ce-2", "type": MARK2, "subject": MARK},
+                     labels_from_record=MARK)
+    assert asyncio.run(store.execute(labelled)) in LABELLED_APPEND_OUTCOMES
+
+
+def test_only_the_tactical_handler_asks_for_a_record_labelled_write():
+    """Every call in the service's own source that passes labels_from_record
+    sits in the tactical events handler."""
+    import ast
+    from pathlib import Path
+    src = Path(main.__file__).resolve().parent
+    found = []
+    for path in sorted(src.rglob("*.py")):
+        if "tests" in path.relative_to(src).parts:
+            continue
+        for node in ast.walk(ast.parse(path.read_text())):
+            if isinstance(node, ast.Call) and any(
+                    kw.arg == "labels_from_record" for kw in node.keywords):
+                found.append(path.relative_to(src).as_posix())
+    assert found == ["handlers/tactical_events.py"]
