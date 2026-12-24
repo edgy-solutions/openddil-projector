@@ -204,6 +204,13 @@ def refuse_row(handler_label: str, reason: str, detail: str = "") -> None:
         _refuse_last_warn[key] = now
 
 
+def value_shape(value: Any) -> str:
+    """A value's shape, for a refusal detail or a log line: never the value."""
+    if isinstance(value, (str, bytes, list, tuple, dict)):
+        return f"{type(value).__name__} of length {len(value)}"
+    return type(value).__name__
+
+
 def refused_rows() -> dict[str, int]:
     """{'handler:reason': count} for the /healthz surface and for checks.
 

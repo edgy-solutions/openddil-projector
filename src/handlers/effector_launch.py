@@ -45,7 +45,7 @@ from metrics import (EFFECTOR_LATE_TERMINAL, EFFECTOR_REFUSED, EFFECTOR_REPLAYED
 from persistence import PostgresPool, Write
 
 from .base import (now_utc, parse_timestamp, refuse_row, releasability_from,
-                    resolve_provenance_from_dict)
+                    resolve_provenance_from_dict, value_shape)
 
 log = logging.getLogger("projector.handlers.effector_launch")
 
@@ -94,12 +94,21 @@ def munition_type_key(munition_type: dict[str, Any] | None) -> str:
     return ".".join(str(int(p)) for p in parts)
 
 
+def _missing_urns(kind: str, event_urn: Any, launcher_urn: Any) -> str:
+    """Names only the urn field or fields that failed, by shape."""
+    return "; ".join(
+        f"{kind} {field}: expected a non-empty value, got {value_shape(value)}"
+        for field, value in (("event_urn", event_urn),
+                             ("launcher_urn", launcher_urn))
+        if not value)
+
+
 async def _handle_fire(decoded: dict[str, Any], pool: PostgresPool) -> None:
     event_urn = decoded.get("event_urn")
     launcher_urn = decoded.get("launcher_urn")
     if not event_urn or not launcher_urn:
         refuse_row("effector_launch", "missing_key",
-                   f"fire with event_urn={event_urn!r} launcher_urn={launcher_urn!r}")
+                   _missing_urns("fire", event_urn, launcher_urn))
         return
 
     admitted = await pool.row_exists(
@@ -208,7 +217,7 @@ async def _handle_resupply(decoded: dict[str, Any], pool: PostgresPool) -> None:
     launcher_urn = decoded.get("launcher_urn")
     if not event_urn or not launcher_urn:
         refuse_row("effector_resupply", "missing_key",
-                   f"resupply with event_urn={event_urn!r} launcher_urn={launcher_urn!r}")
+                   _missing_urns("resupply", event_urn, launcher_urn))
         return
 
     admitted = await pool.row_exists(
@@ -223,7 +232,8 @@ async def _handle_resupply(decoded: dict[str, Any], pool: PostgresPool) -> None:
     supplies = decoded.get("supplies")
     if not isinstance(supplies, list) or not supplies:
         refuse_row("effector_resupply", "no_supplies",
-                   f"resupply {event_urn} carries no supply lines")
+                   "resupply supplies: expected a non-empty list, "
+                   f"got {value_shape(supplies)}")
         return
 
     # Lines with the same munition key are SUMMED into one row (the PK is
@@ -240,7 +250,8 @@ async def _handle_resupply(decoded: dict[str, Any], pool: PostgresPool) -> None:
             qty = int(qty)
         if isinstance(qty, bool) or not isinstance(qty, int) or qty < 0:
             refuse_row("effector_resupply", "bad_quantity",
-                       f"resupply {event_urn} line quantity={qty!r}")
+                       "resupply line quantity: expected a whole number "
+                       f"of zero or more, got {value_shape(qty)}")
             continue
         mt_key = munition_type_key(line.get("munition_type"))
         totals[mt_key] = totals.get(mt_key, 0) + qty
@@ -277,4 +288,6 @@ async def handle(key: str, decoded: dict[str, Any], pool: PostgresPool) -> None:
         EFFECTOR_RESUPPLY_SEEN.inc()
         await _handle_resupply(decoded, pool)
     else:
-        refuse_row("effector_launch", "unknown_pdu_type", str(pdu_type))
+        refuse_row("effector_launch", "unknown_pdu_type",
+                   "pdu_type: expected fire, detonation or "
+                   f"resupply_received, got {value_shape(pdu_type)}")

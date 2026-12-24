@@ -24,7 +24,7 @@ from typing import Any
 
 from persistence import Write
 
-from .base import now_utc, parse_timestamp, refuse_row
+from .base import now_utc, parse_timestamp, refuse_row, value_shape
 
 TABLE = "asset_declaration"
 LABEL = "asset_declaration"
@@ -54,26 +54,33 @@ def validate_declaration(decoded: dict[str, Any], label: str):
     (declared_at, releasable_to) or None after refusing the record."""
     for col in _REQUIRED:
         if not _nonempty_str(decoded.get(col)):
-            refuse_row(label, "missing_field", f"{col}={decoded.get(col)!r}")
+            refuse_row(label, "missing_field",
+                       f"{col}: expected a non-empty string, "
+                       f"got {value_shape(decoded.get(col))}")
             return None
     if decoded.get("source") not in SOURCES:
-        refuse_row(label, "bad_source", f"source={decoded.get('source')!r}")
+        refuse_row(label, "bad_source",
+                   f"source: expected a known source word, "
+                   f"got {value_shape(decoded.get('source'))}")
         return None
     declared_at = parse_timestamp(decoded.get("declared_at"))
     if declared_at is None:
         refuse_row(label, "bad_declared_at",
-                   f"declared_at={decoded.get('declared_at')!r}")
+                   f"declared_at: expected a timestamp, "
+                   f"got {value_shape(decoded.get('declared_at'))}")
         return None
     releasable = decoded.get("releasable_to") or []
     if not isinstance(releasable, list):
-        refuse_row(label, "bad_releasable_to", f"releasable_to={releasable!r}")
+        refuse_row(label, "bad_releasable_to",
+                   f"releasable_to: expected a list, "
+                   f"got {value_shape(releasable)}")
         return None
     return declared_at, [str(r) for r in releasable]
 
 
 def _checked_dims(decoded: dict[str, Any], label: str):
     """(ok, dims). dims is None when absent; ok False after refusing. The
-    detail names offending keys only, never values."""
+    detail names neither keys nor values."""
     dims = decoded.get("dims")
     if dims is None:
         return True, None
@@ -87,7 +94,10 @@ def _checked_dims(decoded: dict[str, Any], label: str):
         ok = isinstance(value, str) or (
             isinstance(value, list) and all(isinstance(v, str) for v in value))
         if not ok:
-            refuse_row(label, "bad_dims", f"dims key {name!r} not str/list[str]")
+            refuse_row(label, "bad_dims",
+                       "dims: expected each value to be a string or a list "
+                       f"of strings, got {value_shape(value)} under a key "
+                       f"that is {value_shape(name)}")
             return False, None
     return True, dims
 

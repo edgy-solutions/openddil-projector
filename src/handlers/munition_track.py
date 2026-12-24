@@ -30,7 +30,7 @@ from metrics import (MUNITION_TRACK_JOINED, MUNITION_TRACK_REFUSED,
 from persistence import PostgresPool
 
 from .base import (now_utc, parse_timestamp, refuse_row,
-                    resolve_provenance_from_dict)
+                    resolve_provenance_from_dict, value_shape)
 from .effector_launch import munition_type_key
 
 log = logging.getLogger("projector.handlers.munition_track")
@@ -63,11 +63,15 @@ async def handle(key: str, decoded: dict[str, Any], pool: PostgresPool) -> None:
         return
     xyz = _ecef(decoded.get("location_ecef"))
     if xyz is None:
-        _refuse("no_location", f"track {urn} has no usable location_ecef")
+        _refuse("no_location",
+                "location_ecef: expected an object with numeric x, y and z, "
+                f"got {value_shape(decoded.get('location_ecef'))}")
         return
     sample_time = parse_timestamp(decoded.get("sample_time"))
     if sample_time is None:
-        _refuse("bad_sample_time", f"track {urn} sample_time={decoded.get('sample_time')!r}")
+        _refuse("bad_sample_time",
+                "sample_time: expected a timestamp, "
+                f"got {value_shape(decoded.get('sample_time'))}")
         return
 
     labels = resolve_provenance_from_dict(

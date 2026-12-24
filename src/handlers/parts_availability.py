@@ -26,7 +26,7 @@ from typing import Any
 
 from persistence import Write
 
-from .base import now_utc, refuse_row, releasability_from
+from .base import now_utc, refuse_row, releasability_from, value_shape
 
 TABLE = "parts_availability"
 
@@ -43,14 +43,18 @@ def handle(key: str, decoded: dict[str, Any]) -> Write | None:
     site = decoded.get("site")
     part_ref = decoded.get("part_ref")
     if not _nonempty_str(site) or not _nonempty_str(part_ref):
-        refuse_row("parts_availability", "missing_key",
-                   f"site={site!r} part_ref={part_ref!r}")
+        failed = [
+            f"{field}: expected a non-empty string, got {value_shape(value)}"
+            for field, value in (("site", site), ("part_ref", part_ref))
+            if not _nonempty_str(value)]
+        refuse_row("parts_availability", "missing_key", "; ".join(failed))
         return None
 
     observed_ns = decoded.get("observed_at_ns")
     if isinstance(observed_ns, bool) or not isinstance(observed_ns, int):
         refuse_row("parts_availability", "no_observed_at",
-                   f"{site}/{part_ref} observed_at_ns={observed_ns!r}")
+                   "observed_at_ns: expected an integer, "
+                   f"got {value_shape(observed_ns)}")
         return None
     secs, rem_ns = divmod(observed_ns, 1_000_000_000)
     observed_at = datetime.fromtimestamp(secs, tz=timezone.utc).replace(

@@ -25,7 +25,8 @@ from typing import Any
 from persistence import Write
 
 from .asset_declaration import none_if_unset
-from .base import now_utc, parse_ns_timestamp, refuse_row, releasability_from
+from .base import (now_utc, parse_ns_timestamp, refuse_row, releasability_from,
+                   value_shape)
 
 TABLE = "asset_fielding"
 LABEL = "asset_fielding"
@@ -36,11 +37,15 @@ def handle(key: str, decoded: dict[str, Any]) -> Write | None:
     for col in _REQUIRED:
         v = decoded.get(col)
         if not (isinstance(v, str) and v.strip()):
-            refuse_row(LABEL, "missing_field", f"{col}={v!r}")
+            refuse_row(LABEL, "missing_field",
+                       f"{col}: expected a non-empty string, "
+                       f"got {value_shape(v)}")
             return None
     serial = none_if_unset(decoded["serial"])
     if serial is None:
-        refuse_row(LABEL, "missing_field", f"serial={decoded['serial']!r}")
+        refuse_row(LABEL, "missing_field",
+                   f"serial: expected a set value, "
+                   f"got {value_shape(decoded['serial'])}")
         return None
     prov = decoded.get("provenance")
     if not isinstance(prov, dict):
@@ -48,18 +53,25 @@ def handle(key: str, decoded: dict[str, Any]) -> Write | None:
     nation = prov.get("originator_nation")
     if not (isinstance(nation, str) and nation.strip()):
         refuse_row(LABEL, "missing_field",
-                   f"provenance.originator_nation={nation!r}")
+                   "provenance.originator_nation: expected a non-empty "
+                   f"string, got {value_shape(nation)}")
         return None
     releasable = prov.get("releasable_to")
     if releasable is not None and not isinstance(releasable, list):
-        refuse_row(LABEL, "bad_releasable_to", f"releasable_to={releasable!r}")
+        refuse_row(LABEL, "bad_releasable_to",
+                   f"releasable_to: expected a list, "
+                   f"got {value_shape(releasable)}")
         return None
     due_by = parse_ns_timestamp(decoded.get("due_by_ns"))
     recorded_at = parse_ns_timestamp(decoded.get("observed_at_ns"))
     if due_by is None or recorded_at is None:
-        refuse_row(LABEL, "bad_timestamp",
-                   f"due_by_ns={decoded.get('due_by_ns')!r} "
-                   f"observed_at_ns={decoded.get('observed_at_ns')!r}")
+        failed = [
+            f"{field}: expected a nanosecond timestamp, "
+            f"got {value_shape(decoded.get(field))}"
+            for field, parsed in (("due_by_ns", due_by),
+                                  ("observed_at_ns", recorded_at))
+            if parsed is None]
+        refuse_row(LABEL, "bad_timestamp", "; ".join(failed))
         return None
     row: dict[str, Any] = {
         "serial": serial,
