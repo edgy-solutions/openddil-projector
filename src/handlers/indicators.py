@@ -25,7 +25,9 @@ The same indicator_id with a later opened_at is a new span.
 
 A record this handler refuses (any reason) or cannot write (write_error) is
 kept in indicators_withheld with stage `projector`, never dropped (ADR-0053
-section 4). Refusal log lines name the indicator id, the key that failed and
+section 4). A time too large for a datetime is refused like a missing one.
+Two sides are identical when they are equal as JSON values (1 and 1.0 are
+equal; true and 1 are not). Refusal log lines name the indicator id, the key that failed and
 the type of a bad value, never a value, a side's content or a subject.
 
 No topic is mapped to this handler yet: it is registered and nothing feeds it.
@@ -90,6 +92,29 @@ def _side_ok(side: Any) -> bool:
     return isinstance(source_class, str) and source_class in _SOURCE_CLASSES
 
 
+def _when(value: Any) -> datetime | None:
+    """Integer ns -> UTC datetime; None for a value that is not a positive
+    integer or that no datetime can hold."""
+    try:
+        return _ns_to_dt(value)
+    except OverflowError:
+        return None
+
+
+def _same_json(a: Any, b: Any) -> bool:
+    """Equal as JSON values, the way the store compares them: 1 and 1.0 are
+    the same number, true is not 1, and key order does not matter."""
+    if isinstance(a, bool) or isinstance(b, bool):
+        return isinstance(a, bool) and isinstance(b, bool) and a == b
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(_same_json(a[k], b[k]) for k in a)
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(map(_same_json, a, b))
+    if isinstance(a, (dict, list)) or isinstance(b, (dict, list)):
+        return False
+    return a == b
+
+
 def _note_conflict(indicator_id: str, stored: str, new: str) -> None:
     now = time.monotonic()
     last = _conflict_last_warn.get(indicator_id)
@@ -135,7 +160,7 @@ async def _refuse(pool: PostgresPool, decoded: dict[str, Any], reason: str,
         detector=decoded.get("detector"),
         asset_id=decoded.get("asset_id"), source=decoded.get("source"),
         owning_tier=decoded.get("owning_tier"),
-        opened_at=_ns_to_dt(decoded.get("opened_at_ns")))
+        opened_at=_when(decoded.get("opened_at_ns")))
 
 
 def _bad(key: str, value: Any) -> str:
@@ -150,7 +175,7 @@ async def handle(key: str, decoded: dict[str, Any], pool: PostgresPool) -> None:
                       _bad("indicator_id", indicator_id))
         return
     ind = f"indicator_id={indicator_id[:64]!r}"
-    opened_at = _ns_to_dt(decoded.get("opened_at_ns"))
+    opened_at = _when(decoded.get("opened_at_ns"))
     if opened_at is None:
         await _refuse(pool, decoded, "missing_opened_at",
                       f"{ind} {_bad('opened_at_ns', decoded.get('opened_at_ns'))}")
@@ -185,12 +210,12 @@ async def handle(key: str, decoded: dict[str, Any], pool: PostgresPool) -> None:
             await _refuse(pool, decoded, reason,
                           f"{ind} {_bad(field, decoded.get(field))}")
             return
-    if decoded["left"] == decoded["right"]:
+    if _same_json(decoded["left"], decoded["right"]):
         await _refuse(pool, decoded, "sides_identical", ind)
         return
     closed_at = None
     if "closed_at_ns" in decoded:
-        closed_at = _ns_to_dt(decoded["closed_at_ns"])
+        closed_at = _when(decoded["closed_at_ns"])
         if closed_at is None:
             await _refuse(pool, decoded, "bad_closed_at",
                           f"{ind} {_bad('closed_at_ns', decoded['closed_at_ns'])}")

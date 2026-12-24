@@ -286,6 +286,61 @@ async def test_refusals_counted_and_kept(mutate, reason):
     assert count_of("withheld") == w0 + 1
 
 
+# A time no datetime can hold: past year 9999, and past what a timedelta holds.
+TOO_LARGE = [10**21, 10**30]
+
+
+@pytest.mark.parametrize("ns", TOO_LARGE)
+async def test_an_opened_at_too_large_for_a_datetime_is_refused_not_raised(ns):
+    r = rec(opened_at_ns=ns)
+    p = FakePool()
+    await handle("k", r, p)
+    assert not p.writes
+    w = only_withheld(p)
+    assert (w["stage"], w["reason"]) == ("projector", "missing_opened_at")
+    assert w["opened_at"] is None and w["body"] == r
+
+
+@pytest.mark.parametrize("ns", TOO_LARGE)
+async def test_a_closed_at_too_large_for_a_datetime_is_refused_not_raised(ns):
+    r = rec(closed_at_ns=ns)
+    p = FakePool()
+    await handle("k", r, p)
+    assert not p.writes
+    w = only_withheld(p)
+    assert (w["stage"], w["reason"]) == ("projector", "bad_closed_at")
+    assert w["opened_at"] is not None
+
+
+@pytest.mark.parametrize("left, right", [
+    (True, 1), (1, True), (False, 0), ({"a": [True]}, {"a": [1]}),
+    ([1, 2], [1, 2, 3]), ({"a": 1}, {"a": 1, "b": None}), ("1", 1),
+    (None, 0), ([1], {"0": 1}),
+])
+async def test_sides_that_differ_as_json_values_are_written(left, right):
+    r = rec()
+    r["right"] = copy.deepcopy(r["left"])
+    r["left"]["value"], r["right"]["value"] = left, right
+    row = await written(r)
+    assert row["left_side"]["value"] is left or row["left_side"]["value"] == left
+    assert type(row["left_side"]["value"]) is type(left)
+    assert type(row["right_side"]["value"]) is type(right)
+
+
+@pytest.mark.parametrize("left, right", [
+    (1, 1.0), ({"a": 1, "b": [2.0]}, {"b": [2], "a": 1.0}), (True, True),
+    (None, None), ("x", "x"),
+])
+async def test_sides_equal_as_json_values_are_refused_as_identical(left, right):
+    r = rec()
+    r["right"] = copy.deepcopy(r["left"])
+    r["left"]["value"], r["right"]["value"] = left, right
+    p = FakePool()
+    await handle("k", r, p)
+    assert not p.writes
+    assert only_withheld(p)["reason"] == "sides_identical"
+
+
 @pytest.mark.parametrize("which, fn", SIDE_PARAMS)
 async def test_a_wrong_side_is_refused(which, fn):
     r = rec()
