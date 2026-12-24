@@ -978,6 +978,52 @@ async def test_real_pg_store_without_the_columns(pool):
     assert json.loads(rows[0]["body"]) == with_context
 
 
+async def test_real_pg_record_with_all_three_keys_stores_the_close_object(pool):
+    g = golden_full()
+    for _ in range(2):
+        await handle("k", g, pool)
+    assert await _count(pool) == 1
+    async with pool._pool.acquire() as conn:
+        row = await conn.fetchrow('SELECT * FROM "failure_episodes"')
+        kind = await conn.fetchval(
+            'SELECT jsonb_typeof("usage_at_close") FROM "failure_episodes"')
+    assert json.loads(row["usage_at_close"]) == g["usage_at_close"]
+    assert json.loads(row["usage_at_open"]) == g["usage_at_open"]
+    assert json.loads(row["condition_ref"]) == g["condition_ref"]
+    assert kind == "object"
+    assert row["body_sha256"] == body_sha256(g)
+
+
+async def test_real_pg_record_without_the_close_key_reads_sql_null(pool):
+    await handle("k", golden_context(), pool)
+    async with pool._pool.acquire() as conn:
+        row = await conn.fetchrow(
+            'SELECT "usage_at_close" IS NULL AS c, "usage_at_open" IS NULL AS u FROM "failure_episodes"')
+    assert (row["c"], row["u"]) == (True, False)
+
+
+async def test_real_pg_store_without_the_close_column(pool):
+    """A store that has the two earlier columns and has not gained
+    usage_at_close: a record with the two earlier keys is written as before;
+    a record with the close key is not written, and is kept in the withheld
+    table as a write error, never dropped."""
+    async with pool._pool.acquire() as conn:
+        await conn.execute(
+            'ALTER TABLE "failure_episodes" DROP COLUMN "usage_at_close"')
+    await handle("k", golden_context(), pool)
+    assert await _count(pool) == 1
+    with_close = golden_full()
+    with_close["episode_id"] = "ep-t-00002"
+    await handle("k", with_close, pool)
+    assert await _count(pool) == 1
+    async with pool._pool.acquire() as conn:
+        rows = await conn.fetch('SELECT * FROM "failure_episodes_withheld"')
+    assert len(rows) == 1
+    assert (rows[0]["stage"], rows[0]["reason"], rows[0]["episode_id"]) == (
+        "projector", "write_error", "ep-t-00002")
+    assert json.loads(rows[0]["body"]) == with_close
+
+
 async def test_real_pg_conflict_keeps_the_first_row(pool):
     await handle("k", golden(), pool)
     changed = golden()
