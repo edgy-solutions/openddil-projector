@@ -41,13 +41,14 @@ from effector_declared_load import DeclaredLoadConfigError, load_declared_load
 from effector_sweep import effector_sweep_loop
 from munition_track_sweep import munition_track_sweep_loop
 from handlers import get_handler
+from handlers.base import value_shape
 from handlers.asset_element_telemetry import (
     ENV_VAR as ELEMENT_STATE_ENV,
     ElementStateConfigError,
     configure as configure_element_state,
 )
 from link_monitor import link_monitor_enabled, link_monitor_loop
-from handlers.base import refuse_row, value_shape
+from handlers.base import refuse_row
 from metrics import (
     BAND_ROW_TYPES,
     BAND_ROWS_REFUSED,
