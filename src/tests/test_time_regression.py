@@ -5,12 +5,14 @@ Pure tests: no container, no database, no port.
 from __future__ import annotations
 
 import asyncio
+import os
 import re
+import subprocess
+import sys
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-import prometheus_client
 import pytest
 
 import main
@@ -171,6 +173,16 @@ def test_bad_values_count_error_and_leave_state_alone(bad):
     assert _delta(before) == _expect(older=1)
 
 
+@pytest.mark.parametrize("bad_time", [
+    datetime(2026, 11, 7, 3, 0, 0), "2026-11-07T03:00:00Z", 12345,
+], ids=["naive", "string", "int"])
+def test_bad_sample_time_for_a_new_asset_is_not_stored(bad_time):
+    before = _snapshot()
+    time_regression.note_written(_sample(asset="never-seen", at=bad_time))
+    assert _delta(before) == _expect(error=1)
+    assert time_regression._last_written == {}
+
+
 class _BadRow:
     table = "telemetry_latest_state"
     mode = "upsert"
@@ -212,11 +224,25 @@ def test_bound_real_size():
     assert len(time_regression._last_written) == 65536
 
 
-@pytest.mark.parametrize("outcome", OUTCOMES)
-def test_all_outcomes_exist_at_import(outcome):
-    assert prometheus_client.REGISTRY.get_sample_value(
-        "projector_time_regression_samples_total",
-        {"outcome": outcome}) is not None
+def test_all_outcomes_exist_at_import():
+    """A fresh interpreter that only imports the metrics module: every
+    outcome is already a series at zero. Checked out of process, because
+    reading a label in this process would create it."""
+    src = str(Path(__file__).resolve().parents[1])
+    code = (
+        "import metrics, prometheus_client\n"
+        "for o in %r:\n"
+        "    v = prometheus_client.REGISTRY.get_sample_value(\n"
+        "        'projector_time_regression_samples_total', {'outcome': o})\n"
+        "    print(o, v)\n" % (OUTCOMES,))
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(
+        [src] + [p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p])
+    out = subprocess.run([sys.executable, "-B", "-c", code], env=env,
+                         capture_output=True, text=True, timeout=60,
+                         stdin=subprocess.DEVNULL)
+    assert out.returncode == 0, out.stderr[-400:]
+    assert out.stdout.split() == [w for o in OUTCOMES for w in (o, "0.0")]
 
 
 # -- the _persist hook -------------------------------------------------------
