@@ -78,6 +78,13 @@ def _note_conflict(episode_id: str, stored: str, new: str) -> None:
         _conflict_last_warn[episode_id] = now
 
 
+def _shape(value: Any) -> str:
+    """A value's shape, for a log line or a refusal detail: never the value."""
+    if isinstance(value, str):
+        return f"str of length {len(value)}"
+    return type(value).__name__
+
+
 async def _label_policy_id(pool: PostgresPool) -> str | None:
     """Asked once per process and cached on the pool. A policy change is a
     DESIGN-2026-11-06 section 1.4 backfill, not a re-read here."""
@@ -173,11 +180,11 @@ async def handle(key: str, decoded: dict[str, Any], pool: PostgresPool) -> None:
                                releasable)
     except ValueError:
         await _refuse(pool, decoded, "label_policy_invalid",
-                      f"{ep} policy_id={str(policy_id)[:64]!r}")
+                      f"{ep} policy_id is {_shape(policy_id)}")
         return
     if compiled is None and isinstance(policy_id, str) and policy_id:
         await _refuse(pool, decoded, "label_invalid",
-                      f"{ep} policy_id={policy_id[:64]!r}")
+                      f"{ep} policy_id is {_shape(policy_id)}")
         return
     label_key, label = compiled if compiled is not None else (None, None)
     row: dict[str, Any] = {
@@ -205,7 +212,10 @@ async def handle(key: str, decoded: dict[str, Any], pool: PostgresPool) -> None:
     try:
         outcome = await pool.insert_failure_episode(row)
     except PostgresWriteError as exc:
-        log.error("failure episode %s not written: %s", episode_id, exc)
+        # The type only: the driver's text can quote row values.
+        cause = type(exc.__cause__).__name__ if exc.__cause__ is not None else None
+        log.error("failure episode %s not written: %s%s", episode_id,
+                  type(exc).__name__, f" from {cause}" if cause else "")
         await withhold(pool, decoded, "projector", "write_error",
                        asset_id=decoded["asset_id"], episode_id=episode_id,
                        detected_at=detected_at, edge_id=row["edge_id"],

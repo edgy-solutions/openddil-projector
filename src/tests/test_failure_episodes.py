@@ -1216,3 +1216,109 @@ async def test_real_pg_overflowing_time_is_withheld_with_a_null_time(pool):
         rows = await conn.fetch('SELECT * FROM "failure_episodes_withheld"')
     assert [(w["stage"], w["reason"], w["detected_at"]) for w in rows] == [
         ("projector", "missing_detected_at", None)]
+
+
+# -- a policy id is given by shape, a write error by type ---------------------
+
+PMARK = "MARKER-91be-policy-text"
+
+
+def _everything(caplog) -> str:
+    return " ".join(r.getMessage() + " " + str(r.args) + " " + str(r.exc_info)
+                    for r in caplog.records)
+
+
+def _withheld_text(p: FakePool) -> str:
+    return " ".join(repr(w) for w in p.withheld.values())
+
+
+async def _policy_refusal(policy, reason, monkeypatch, caplog):
+    def compile_stub(*a):
+        if reason == "label_policy_invalid":
+            raise ValueError(PMARK)
+        return None
+
+    monkeypatch.setattr(fe_mod, "compile_lk1", compile_stub)
+    r = golden()
+    p = FakePool()
+    p.policy = policy
+    p2, seen, text = None, [], ""
+    base_mod._refuse_last_warn.clear()
+    real = fe_mod.refuse_row
+
+    def spy(label, why, detail=""):
+        seen.append((why, detail))
+        real(label, why, detail)
+
+    monkeypatch.setattr(fe_mod, "refuse_row", spy)
+    with caplog.at_level(logging.DEBUG):
+        await handle("k", r, p)
+    return p, seen, _everything(caplog)
+
+
+@pytest.mark.parametrize("reason", ["label_policy_invalid", "label_invalid"])
+async def test_a_string_policy_id_is_given_by_length_not_value(reason, monkeypatch,
+                                                               caplog):
+    policy = PMARK + "-" + "x" * 80
+    p, seen, text = await _policy_refusal(policy, reason, monkeypatch, caplog)
+    assert [why for why, _ in seen] == [reason]
+    assert seen[0][1] == f"episode_id='ep-t-0001' policy_id is str of length {len(policy)}"
+    assert PMARK not in text and PMARK not in seen[0][1]
+    assert PMARK not in _withheld_text(p)
+    assert len(p.withheld) == 1 and not p.rows
+    w = next(iter(p.withheld.values()))
+    assert (w["stage"], w["reason"]) == ("projector", reason)
+
+
+async def test_a_non_string_policy_id_is_given_by_type_only(monkeypatch, caplog):
+    p, seen, text = await _policy_refusal(
+        {"k": PMARK}, "label_policy_invalid", monkeypatch, caplog)
+    assert [why for why, _ in seen] == ["label_policy_invalid"]
+    assert seen[0][1] == "episode_id='ep-t-0001' policy_id is dict"
+    assert PMARK not in text and PMARK not in _withheld_text(p)
+    assert next(iter(p.withheld.values()))["reason"] == "label_policy_invalid"
+
+
+def _error_lines(caplog) -> list[str]:
+    return [r.getMessage() for r in caplog.records
+            if r.levelno == logging.ERROR and "not written" in r.getMessage()]
+
+
+async def test_write_error_with_a_cause_names_both_types_only(caplog):
+    p = FakePool()
+    err = PostgresWriteError("non-retryable write to failure_episodes: " + PMARK)
+    err.__cause__ = ValueError(PMARK)
+    p.raise_on_insert = err
+    with caplog.at_level(logging.DEBUG):
+        await handle("k", golden(), p)
+    assert PMARK not in _everything(caplog)
+    assert PMARK not in _withheld_text(p)
+    lines = _error_lines(caplog)
+    assert len(lines) == 1
+    assert "ep-t-0001" in lines[0]
+    assert "PostgresWriteError" in lines[0] and "ValueError" in lines[0]
+    assert all(r.exc_info is None for r in caplog.records)
+    w = next(iter(p.withheld.values()))
+    assert (w["stage"], w["reason"]) == ("projector", "write_error")
+
+
+async def test_write_error_without_a_cause_names_its_type_only(caplog):
+    p = FakePool()
+    p.raise_on_insert = PostgresWriteError(PMARK)
+    with caplog.at_level(logging.DEBUG):
+        await handle("k", golden(), p)
+    assert PMARK not in _everything(caplog)
+    assert PMARK not in _withheld_text(p)
+    lines = _error_lines(caplog)
+    assert len(lines) == 1 and "PostgresWriteError" in lines[0]
+    assert "ep-t-0001" in lines[0]
+    assert next(iter(p.withheld.values()))["reason"] == "write_error"
+
+
+def test_handler_source_never_formats_a_policy_id_value_or_an_exception():
+    src = Path(fe_mod.__file__).read_text()
+    assert "policy_id[:64]" not in src
+    assert "str(policy_id)[:64]" not in src
+    i = src.index("not written")
+    call = src[src.rfind("log.error", 0, i):src.index(")", i)]
+    assert "exc" not in call.replace("exc.", "").replace("type(exc", "")
