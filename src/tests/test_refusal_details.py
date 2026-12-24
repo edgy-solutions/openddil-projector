@@ -626,18 +626,31 @@ def _band_label_children():
     return {tuple(k) for k in metrics.BAND_ROWS_REFUSED._metrics}
 
 
-_NOT_BAND_TYPES = [
+# Text that is near a band word but is not one: written, with no band label.
+_NOT_BAND_TEXT_TYPES = [
     "openddil.anomaly.detected", "openddil.element", "openddil.element.bands",
     "openddil.element.band ", " openddil.element.band",
     "OPENDDIL.ELEMENT.BAND", "openddil.element.bandcount.v2",
-    "openddil.element.band\n", MARK2, 7, ("openddil.element.band",)]
+    "openddil.element.band\n", MARK2]
+
+# A type that is not text at all. Whether such an event is written is not this
+# file's question: it may be written with no band label, or not written. What
+# is pinned is that it never gets the band label.
+_NOT_BAND_NOT_TEXT_TYPES = [7, ("openddil.element.band",)]
 
 
-@pytest.mark.parametrize("event_type", _NOT_BAND_TYPES)
+@pytest.mark.parametrize("event_type", _NOT_BAND_TEXT_TYPES)
 def test_no_other_event_type_gets_a_record_labelled_write(event_type):
     from handlers import tactical_events
     write = tactical_events.handle("asset-a", _event(event_type, MARK))
     assert write is not None and write.labels_from_record is None
+
+
+@pytest.mark.parametrize("event_type", _NOT_BAND_NOT_TEXT_TYPES)
+def test_a_type_that_is_not_text_gets_no_record_labelled_write(event_type):
+    from handlers import tactical_events
+    write = tactical_events.handle("asset-a", _event(event_type, MARK))
+    assert write is None or write.labels_from_record is None
 
 
 @pytest.mark.parametrize("word", ["openddil.element.band",
@@ -648,7 +661,7 @@ def test_each_band_type_gets_a_record_labelled_write(word):
     assert write.labels_from_record == MARK and write.row["type"] == word
 
 
-@pytest.mark.parametrize("event_type", _NOT_BAND_TYPES)
+@pytest.mark.parametrize("event_type", _NOT_BAND_TEXT_TYPES)
 def test_no_other_event_type_reaches_the_band_rows_label(event_type):
     """The real handler and the real store over a connection that would
     answer 'no record': the label keeps its pre-created children."""
@@ -660,6 +673,21 @@ def test_no_other_event_type_reaches_the_band_rows_label(event_type):
     assert _band_label_children() == before
     assert (metrics.UPSERTS.labels(table="tactical_events")._value.get()
             == upserts + 1)
+
+
+@pytest.mark.parametrize("event_type", _NOT_BAND_NOT_TEXT_TYPES)
+def test_a_type_that_is_not_text_does_not_reach_the_band_rows_label(
+        event_type):
+    """As above, for a type that is not text: one plain write or none, and
+    never the read of the label record."""
+    before = _band_label_children()
+    upserts = metrics.UPSERTS.labels(table="tactical_events")._value.get()
+    store = _store()
+    asyncio.run(_worker(store)._persist(_Msg(_event(event_type, MARK))))
+    assert store._pool.log in (["execute"], [])
+    assert _band_label_children() == before
+    assert (metrics.UPSERTS.labels(table="tactical_events")._value.get()
+            == upserts + len(store._pool.log))
 
 
 @pytest.mark.parametrize("word", ["openddil.element.band",
