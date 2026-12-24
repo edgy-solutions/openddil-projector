@@ -557,7 +557,9 @@ class PostgresPool:
     # Parameters $1..$10 are shared by the advance and stored statements:
     # $1 indicator_id, $2 opened_at, $3 detector, $4 asset_id, $5 source,
     # $6 owning_tier, $7 left_side, $8 right_side, $9 originator_nation,
-    # $10 releasable_to.
+    # $10 releasable_to. `releasable_to` is compared without regard to order:
+    # the same members the same number of times, in any order, are one
+    # identity. The stored row keeps the order it was first written with.
     _INDICATOR_IDENTITY_SQL = (
         '"detector" = $3::text '
         'AND "asset_id" IS NOT DISTINCT FROM $4::text '
@@ -566,7 +568,8 @@ class PostgresPool:
         'AND "left_side" = $7::jsonb '
         'AND "right_side" = $8::jsonb '
         'AND "originator_nation" = $9::text '
-        'AND "releasable_to" = $10::text[]')
+        'AND ARRAY(SELECT m FROM unnest("releasable_to") AS m ORDER BY m) '
+        '= ARRAY(SELECT m FROM unnest($10::text[]) AS m ORDER BY m)')
 
     @staticmethod
     def build_indicator_insert_sql(columns: list[str]) -> str:
@@ -599,10 +602,10 @@ class PostgresPool:
 
     @staticmethod
     def build_indicator_stored_sql() -> str:
-        """The stored span's hash, whether it is open, its count, and whether
-        its identity equals the new record's. Parameters $1..$10. Pure."""
-        return ('SELECT "body_sha256", ("closed_at" IS NULL) AS "is_open", '
-                '"count", ('
+        """The stored span's hash, when it closed (NULL while open), its
+        count, and whether its identity equals the new record's. Parameters
+        $1..$10. Pure."""
+        return ('SELECT "body_sha256", "closed_at", "count", ('
                 + PostgresPool._INDICATOR_IDENTITY_SQL
                 + ') AS "same_identity" FROM "indicators" '
                 'WHERE "indicator_id" = $1::text '
@@ -665,9 +668,14 @@ class PostgresPool:
                 return StoredHashOutcome("conflict", "")
             if stored["body_sha256"] == row["body_sha256"]:
                 return "duplicate"
-            if (stored["same_identity"] and row["closed_at"] is None
-                    and row["count"] <= stored["count"]):
-                return "stale"
+            if stored["same_identity"]:
+                if row["closed_at"] is None:
+                    if row["count"] <= stored["count"]:
+                        return "stale"
+                elif (stored["closed_at"] == row["closed_at"]
+                        and stored["count"] == row["count"]):
+                    # The stored close again, in another form.
+                    return "stale"
             return StoredHashOutcome("conflict", stored["body_sha256"] or "")
 
         return await self._retrying("write_indicator", op)

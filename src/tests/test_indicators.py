@@ -636,12 +636,23 @@ def test_advance_sql_sets_exactly_four_columns_and_guards_the_rest():
 
 def test_stored_sql_holds_the_identity_comparison():
     sql = PostgresPool.build_indicator_stored_sql()
-    assert sql.startswith("SELECT ")
+    assert sql.startswith('SELECT "body_sha256", "closed_at", "count", (')
+    assert "is_open" not in sql
+    assert set(re.findall(r"\$(\d+)", sql)) == {str(i) for i in range(1, 11)}
     for c in ("body_sha256", "closed_at", "count", *IDENTITY):
         assert f'"{c}"' in sql, c
     assert '"asset_id" IS NOT DISTINCT FROM' in sql
     assert '"source" IS NOT DISTINCT FROM' in sql
     assert "UPDATE" not in sql and "DELETE" not in sql
+
+
+def test_releasable_to_is_compared_sorted_in_both_statements():
+    want = ('ARRAY(SELECT m FROM unnest("releasable_to") AS m ORDER BY m) '
+            '= ARRAY(SELECT m FROM unnest($10::text[]) AS m ORDER BY m)')
+    for sql in (PostgresPool.build_indicator_advance_sql(),
+                PostgresPool.build_indicator_stored_sql()):
+        assert sql.count(want) == 1
+        assert '"releasable_to" = $10' not in sql
 
 
 def test_withheld_sql_counts_a_repeat():
@@ -695,9 +706,16 @@ async def _pool_row(record: dict) -> dict:
     return await written(record)
 
 
-def _stored(h="old", is_open=True, count=1, same=True) -> dict:
-    return {"body_sha256": h, "is_open": is_open, "count": count,
+CLOSED_AT = datetime(2023, 11, 14, 22, 13, 31, tzinfo=timezone.utc)
+
+
+def _stored(h="old", closed_at=None, count=1, same=True) -> dict:
+    return {"body_sha256": h, "closed_at": closed_at, "count": count,
             "same_identity": same}
+
+
+def test_the_closing_time_of_the_helper_record():
+    assert ind_mod._when(closed(rec())["closed_at_ns"]) == CLOSED_AT
 
 
 async def test_pool_binds_both_sides_and_label_as_json_text():
@@ -743,13 +761,19 @@ async def test_pool_advanced_and_closed():
 
 @pytest.mark.parametrize("record, stored, expected", [
     (rec(), _stored(h=fe_body_sha256(rec())), "duplicate"),
-    (closed(rec()), _stored(h=fe_body_sha256(closed(rec())), is_open=False), "duplicate"),
+    (closed(rec()), _stored(h=fe_body_sha256(closed(rec())), closed_at=CLOSED_AT), "duplicate"),
     (rec(count=2), _stored(count=3), "stale"),
     (rec(count=3), _stored(count=3), "stale"),
-    (rec(count=1), _stored(count=3, is_open=False), "stale"),
-    (rec(count=9), _stored(count=3, is_open=False), "conflict"),
+    (rec(count=1), _stored(count=3, closed_at=CLOSED_AT), "stale"),
+    (rec(count=3), _stored(count=3, closed_at=CLOSED_AT), "stale"),
+    (rec(count=9), _stored(count=3, closed_at=CLOSED_AT), "conflict"),
     (closed(rec(), count=2), _stored(count=3), "conflict"),
-    (closed(rec(), count=3), _stored(count=3, is_open=False), "conflict"),
+    (closed(rec(), count=3), _stored(count=3, closed_at=CLOSED_AT), "stale"),
+    (closed(rec(), count=3), _stored(count=3, closed_at=CLOSED_AT, same=False), "conflict"),
+    (closed(rec(), count=2), _stored(count=3, closed_at=CLOSED_AT), "conflict"),
+    (closed(rec(), count=4), _stored(count=3, closed_at=CLOSED_AT), "conflict"),
+    (closed(rec(), count=3, after_s=20), _stored(count=3, closed_at=CLOSED_AT), "conflict"),
+    (closed(rec(), count=3), _stored(count=3), "conflict"),
     (rec(count=2), _stored(count=1, same=False), "conflict"),
     (rec(count=1), _stored(count=3, same=False), "conflict"),
     (rec(count=9), _stored(count=3), "conflict"),
@@ -1100,6 +1124,76 @@ async def test_real_pg_close_then_the_same_close_is_a_duplicate(pool):
     assert row["count"] == 3 and row["body_sha256"] == fe_body_sha256(c)
     assert await put(pool, c) == "duplicate"
     assert await only_row(pool) == row
+
+
+def _closed_one_ns_later(r):
+    r["closed_at_ns"] += 1
+
+
+@pytest.mark.parametrize("change", [_left_float, _one_ns_later, _closed_one_ns_later],
+                         ids=["1-as-1.0", "opened-under-a-microsecond-later",
+                              "closed-under-a-microsecond-later"])
+async def test_real_pg_an_equal_close_in_another_form_is_stale_and_the_row_is_untouched(
+        pool, change, caplog):
+    await put(pool, rec(1, count=3))
+    first = closed(rec(1), count=3)
+    assert await put(pool, first) == "closed"
+    before = await only_row(pool)
+    again = copy.deepcopy(first)
+    change(again)
+    assert fe_body_sha256(again) != fe_body_sha256(first)
+    ind_mod._conflict_last_warn.clear()
+    with caplog.at_level(logging.WARNING, logger=ind_mod.log.name):
+        assert await put(pool, again) == "stale"
+    assert await only_row(pool) == before
+    assert "conflict" not in caplog.text
+
+
+@pytest.mark.parametrize("change", [
+    lambda r: r.update(count=2), lambda r: r.update(count=4),
+    lambda r: r.update(closed_at_ns=r["closed_at_ns"] + 1000),
+    lambda r: r.update(closed_at_ns=r["closed_at_ns"] - 1),
+], ids=["lower-count", "higher-count", "a-microsecond-later", "a-nanosecond-earlier"])
+async def test_real_pg_a_close_that_differs_from_the_stored_close_is_a_conflict(
+        pool, change):
+    await put(pool, rec(1, count=3))
+    first = closed(rec(1), count=3)
+    assert await put(pool, first) == "closed"
+    before = await only_row(pool)
+    other = copy.deepcopy(first)
+    change(other)
+    assert await put(pool, other) == "conflict"
+    assert await only_row(pool) == before
+
+
+@pytest.mark.parametrize("first, second", [
+    (["BDR", "CCC"], ["CCC", "BDR"]),
+    (["CCC", "BDR", "ATL"], ["ATL", "BDR", "CCC"]),
+    (["BDR", "CCC", "BDR"], ["BDR", "BDR", "CCC"]),
+    ([], []),
+], ids=["two-swapped", "three-sorted", "a-repeat-kept", "both-empty"])
+async def test_real_pg_releasable_to_in_another_order_is_the_same_identity(
+        pool, first, second):
+    assert await put(pool, rec(1, count=1, releasable_to=first)) == "inserted"
+    assert await put(pool, rec(1, count=2, releasable_to=second)) == "advanced"
+    row = await only_row(pool)
+    assert row["count"] == 2 and row["releasable_to"] == first
+    assert await put(pool, rec(1, count=1, releasable_to=second)) == "stale"
+    assert await put(pool, closed(rec(1, releasable_to=second), count=2)) == "closed"
+    assert (await only_row(pool))["releasable_to"] == first
+
+
+@pytest.mark.parametrize("first, second", [
+    (["BDR", "CCC"], ["BDR"]),
+    (["BDR"], ["BDR", "BDR"]),
+    (["BDR", "CCC"], ["BDR", "ccc"]),
+    (["BDR"], []),
+], ids=["a-member-gone", "a-member-twice", "another-case", "emptied"])
+async def test_real_pg_other_releasable_to_members_are_a_conflict(pool, first, second):
+    assert await put(pool, rec(1, count=1, releasable_to=first)) == "inserted"
+    before = await only_row(pool)
+    assert await put(pool, rec(1, count=2, releasable_to=second)) == "conflict"
+    assert await only_row(pool) == before
 
 
 async def test_real_pg_a_closed_row_never_changes(pool):

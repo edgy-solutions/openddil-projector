@@ -11,8 +11,8 @@ section 1). This handler writes one row per open-to-close span, keyed
 Write rule (PostgresPool.write_indicator). While a span is open its `count`
 may rise and it may be closed. Nothing else about it ever changes, and a
 closed span never changes. The identity of a span is: detector, asset_id,
-source, owning_tier, both sides, originator_nation and releasable_to. For the
-same key:
+source, owning_tier, both sides, originator_nation and releasable_to (its
+members in any order). For the same key:
   - not stored yet: `inserted`;
   - stored open, same identity, an open record with a `count` above the
     stored one: the row advances (`advanced`);
@@ -22,6 +22,9 @@ same key:
   - the same body hash as stored: `duplicate`;
   - same identity, an open record whose `count` is not above the stored
     one: `stale` (an earlier state delivered again; the stored row is kept);
+  - same identity, a closing record with the stored `count` and the stored
+    closing time, to the microsecond the store keeps: `stale` too (the
+    stored close delivered again in another form);
   - anything else: a counted, logged `conflict`; the stored row never changes.
 The same indicator_id with a later opened_at is a new span.
 
