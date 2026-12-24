@@ -40,6 +40,10 @@ from .base import (now_utc, parse_timestamp, releasability_from,
 
 TABLE = "telemetry_latest_state"
 
+# ADR-0052 section 4: operational_state booleans stored as observed, each
+# beside a `<name>_at` column. See the write in handle() for the rule.
+OBSERVED_BOOLEAN_STATES = ("emitting", "launcher_raised")
+
 _POSTURE_STATUS_PREFIX = "POSTURE_STATUS_"
 
 
@@ -206,6 +210,21 @@ def handle(key: str, decoded: dict[str, Any]) -> Write | None:
         "reporting_status_at": now,
         "updated_at": now,
     }
+
+    # ADR-0052 section 4: `emitting` and `launcher_raised` are stored as the
+    # leaf reported them, each with its own `_at` time. Null means "not
+    # observed" and is never coerced to false, so a record that does not
+    # carry one of them as a real boolean omits both of that state's keys:
+    # the upsert then leaves the last observed value and its time alone
+    # (the same omission mechanism operational_status uses below). The
+    # `_at` time is the leaf's own sample time, not this reader's clock,
+    # so it says when the state was true at the asset; a record with no
+    # sample time stores the value with a null `_at`.
+    for name in OBSERVED_BOOLEAN_STATES:
+        value = op_state.get(name)
+        if isinstance(value, bool):
+            row[name] = value
+            row[name + "_at"] = row["last_sample_at"]
 
     # ADR-0044 lifecycle slice 1 (slice "A": now sourced from op_status_claim,
     # computed above from the field first and the DIS fallback second, rather
