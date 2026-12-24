@@ -116,3 +116,30 @@ def test_proto_decoder_roundtrips_a_real_message():
     out = dec.decode(msg.SerializeToString())
     assert out["asset_id"] == "USA-ARMY-1HBCT-M1A2-4773"
     assert out["baseline_id"] == "M1A2-SEPv3-Baseline-2024.2"
+
+
+@pytest.mark.skipif(
+    not _contracts_available(),
+    reason="openddil-contracts gen/python not on PYTHONPATH",
+)
+def test_proto_decoder_keeps_an_explicit_false_and_drops_an_unset_boolean():
+    """ADR-0052 section 4 rests on this: an observed false reaches the
+    handler as False, and a state the producer never set is absent, not
+    False. Both hold because the two fields carry explicit presence."""
+    from openddil.telemetry.v1 import telemetry_pb2 as pb
+
+    from handlers import get_handler
+
+    msg = pb.EntityTelemetryEvent()
+    msg.asset.asset_id = "A1"
+    msg.kinematics.position.wgs84.lat.value = 51.17
+    msg.operational_state.emitting = False
+    dec = ProtoDecoder("openddil.telemetry.v1.EntityTelemetryEvent")
+    out = dec.decode(msg.SerializeToString())
+    assert out["operational_state"]["emitting"] is False
+    assert "launcher_raised" not in out["operational_state"]
+
+    write = get_handler("telemetry_latest")("A1", out)
+    assert write.row["emitting"] is False
+    assert "launcher_raised" not in write.row
+    assert "launcher_raised_at" not in write.row

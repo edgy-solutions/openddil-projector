@@ -6,7 +6,9 @@ True) produces from each topic's proto (or the CloudEvents JSON envelope).
 """
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
+
+import pytest
 
 from handlers import get_handler
 from persistence import Revive
@@ -236,6 +238,116 @@ def test_telemetry_latest_extracts_operational_state():
     # op_state columns are NOT in jsonb_columns — they're scalar text/bool.
     assert "power_state" not in write.jsonb_columns
     assert "actively_receiving" not in write.jsonb_columns
+
+
+# -- ADR-0052 section 4: emitting and launcher_raised, stored as observed ----
+
+_OBSERVED_STATES = ("emitting", "launcher_raised")
+_OBSERVED_SAMPLE_TIME = "2026-12-24T01:02:03Z"
+
+
+def _observed_state_write(op_state, *, sample_time=_OBSERVED_SAMPLE_TIME,
+                          kinematics=True):
+    decoded = {
+        "asset": {"asset_id": "A1"},
+        "operational_state": op_state,
+        "provenance": {"edge_id": "edge-01", "region_id": "region-01"},
+    }
+    if kinematics:
+        decoded["kinematics"] = {"position": {"wgs84": {
+            "lat": {"value": 51.17, "unit": "deg"},
+            "lon": {"value": 4.21, "unit": "deg"},
+        }}}
+    if sample_time is not None:
+        decoded["provenance"]["sample_time"] = sample_time
+    return get_handler("telemetry_latest")("A1", decoded)
+
+
+@pytest.mark.parametrize("name", _OBSERVED_STATES)
+@pytest.mark.parametrize("value", [True, False])
+def test_telemetry_latest_stores_an_observed_state_with_the_sample_time(
+        name, value):
+    """A real boolean is stored as reported, false as false, and its `_at`
+    is the leaf's sample time, not this reader's clock."""
+    write = _observed_state_write({name: value})
+    assert write.row[name] is value
+    assert write.row[name + "_at"] == datetime(
+        2026, 12, 24, 1, 2, 3, tzinfo=timezone.utc)
+    assert write.row[name + "_at"] != write.row["updated_at"]
+    assert name not in write.jsonb_columns
+    assert name + "_at" not in write.jsonb_columns
+
+
+@pytest.mark.parametrize("name", _OBSERVED_STATES)
+def test_telemetry_latest_omits_a_state_the_record_does_not_carry(name):
+    """Null means not observed. A record without the state omits both keys,
+    so the upsert leaves the last observed value and its time alone, and
+    never writes a false or a null over them."""
+    other = next(n for n in _OBSERVED_STATES if n != name)
+    write = _observed_state_write({other: True})
+    assert name not in write.row
+    assert name + "_at" not in write.row
+    assert write.row[other] is True
+
+
+def test_telemetry_latest_omits_both_states_with_no_operational_state():
+    decoded = {
+        "asset": {"asset_id": "A1"},
+        "kinematics": {"position": {"wgs84": {
+            "lat": {"value": 51.17, "unit": "deg"},
+            "lon": {"value": 4.21, "unit": "deg"},
+        }}},
+        "provenance": {"sample_time": _OBSERVED_SAMPLE_TIME},
+    }
+    write = get_handler("telemetry_latest")("A1", decoded)
+    for name in _OBSERVED_STATES:
+        assert name not in write.row
+        assert name + "_at" not in write.row
+
+
+@pytest.mark.parametrize("name", _OBSERVED_STATES)
+@pytest.mark.parametrize("bad", [None, "true", "false", 1, 0, [], {}])
+def test_telemetry_latest_leaves_a_state_alone_on_a_value_that_is_no_boolean(
+        name, bad):
+    """A value that is not a real boolean is not an observation: nothing is
+    coerced, and neither the state nor its time is written."""
+    write = _observed_state_write({name: bad})
+    assert name not in write.row
+    assert name + "_at" not in write.row
+
+
+@pytest.mark.parametrize("name", _OBSERVED_STATES)
+@pytest.mark.parametrize("value", [True, False])
+def test_telemetry_latest_stores_an_observed_state_with_no_sample_time(
+        name, value):
+    """With no sample time the value is still stored, and its `_at` is
+    null: the reader's clock is not put in its place."""
+    write = _observed_state_write({name: value}, sample_time=None)
+    assert write.row[name] is value
+    assert name + "_at" in write.row
+    assert write.row[name + "_at"] is None
+
+
+def test_telemetry_latest_status_only_record_omits_the_observed_states():
+    """A status-only record is not the asset reporting, so it must not
+    touch either state or its time."""
+    write = _observed_state_write(
+        {"operational_status": "OPERATIONAL_STATUS_REMOVED",
+         "emitting": True, "launcher_raised": False},
+        kinematics=False)
+    for name in _OBSERVED_STATES:
+        assert name not in write.row
+        assert name + "_at" not in write.row
+
+
+def test_telemetry_latest_observed_states_leave_posture_status_alone():
+    """Neither state feeds posture_status: the decided value is stored
+    unchanged whatever they say."""
+    with_states = _observed_state_write(
+        {"posture_status": "POSTURE_STATUS_MOVING",
+         "emitting": True, "launcher_raised": True})
+    without = _observed_state_write({"posture_status": "POSTURE_STATUS_MOVING"})
+    assert with_states.row["posture_status"] == without.row["posture_status"]
 
 
 # -- ADR-0044 amendment: "posture, a third column" ---------------------------
