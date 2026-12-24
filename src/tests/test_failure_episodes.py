@@ -38,6 +38,9 @@ GOLDEN_WITHHELD_SHA256 = "68bee17ae03e4bdd02a935c1f6d86ca2a2dae91bc1c90f24c63293
 GOLDEN_CONTEXT = Path(__file__).parent / "golden" / "failure_episode_record_with_context.json"
 GOLDEN_CONTEXT_SHA256 = "46010454f601303fd3b0cc216efa2fb40c9e36925ddb671252c11a81d0d28b3f"
 GOLDEN_CONTEXT_BODY_SHA256 = "a96aae4011fd821731555fbef2d6cf5766d9e615cafdddb489dc4da0736a8f70"
+# CONTRACT COPY of cm-service src/tests/golden/failure_episode_record_with_close_usage.json.
+GOLDEN_CLOSE = Path(__file__).parent / "golden" / "failure_episode_record_with_close_usage.json"
+GOLDEN_CLOSE_SHA256 = "36590d95087439550b0739c8932045ce79a74d68f37d0b0d648d9acd94abfe9c"
 CONTEXT_COLUMNS = ("condition_ref", "usage_at_open", "usage_at_close")
 GOLDEN_SHA256 = "cc42f7199b7ca7a4f1f3f2a034075a935ec9e406063afeeedacc6e516a6dbfbb"
 # body_sha256 of the golden record: canonical JSON, sorted keys, no spaces.
@@ -102,15 +105,8 @@ def golden_context() -> dict:
 
 
 def golden_full() -> dict:
-    """The with-context record plus a usage_at_close read later than usage_at_open."""
-    r = golden_context()
-    r["usage_at_close"] = {
-        "as_of_ns": 1700000200000000000,
-        "meters": {"count:moves": {"status": "read", "value": 5},
-                   "count:rounds": {"status": "read", "value": 65}},
-        "read_at_ns": 1700000200000000000,
-    }
-    return r
+    """The service's own record with all three keys: the with-context record plus usage_at_close."""
+    return json.loads(GOLDEN_CLOSE.read_bytes())
 
 
 def rec(n: int) -> dict:
@@ -182,6 +178,22 @@ def test_context_golden_is_the_contract_copy():
 
 def test_migration_columns_parsed():
     assert len(MIGRATION_COLUMNS) == 22 and MIGRATION_COLUMNS[0] == "episode_id"
+
+
+def test_close_golden_is_the_contract_copy_and_differs_only_by_the_close_key():
+    assert hashlib.sha256(GOLDEN_CLOSE.read_bytes()).hexdigest() == GOLDEN_CLOSE_SHA256
+    full = golden_full()
+    close = full.pop("usage_at_close")
+    assert full == golden_context()
+    assert set(close) == {"as_of_ns", "read_at_ns", "meters"}
+    assert close["as_of_ns"] == full["cleared_at_ns"]
+
+
+async def test_close_golden_stores_the_service_object_unchanged():
+    row = await written(golden_full())
+    assert row["usage_at_close"] == golden_full()["usage_at_close"]
+    assert row["usage_at_open"] == golden_context()["usage_at_open"]
+    assert row["usage_at_close"] != row["usage_at_open"]
 
 
 async def test_golden_record_one_write_every_column():
