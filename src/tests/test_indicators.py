@@ -3,8 +3,9 @@
 A row is one open-to-close span keyed (indicator_id, opened_at). While open its
 count may rise and it may close; nothing else changes and a closed row never
 changes. The first part needs no database. The real-Postgres part skips when
-PROJECTOR_TEST_PG_DSN is unset (and fails under CI), and also skips, naming the
-file, when the migration file is not found: see _migration_path().
+PROJECTOR_TEST_PG_DSN is unset (and fails under CI). It creates the two tables
+from a copy of the stack repository's DDL kept in this file; one test compares
+the copy with the migration file whenever that file is beside this repository.
 """
 from __future__ import annotations
 
@@ -801,13 +802,81 @@ DSN = os.environ.get("PROJECTOR_TEST_PG_DSN")
 MIGRATION_NAME = "20261224040000_indicators.sql"
 
 
+# The two tables as the stack repository's migration creates them, without its
+# comments. A copy, so these tests run where the stack checkout beside this
+# repository does not hold the migration yet; the test below compares the copy
+# with the file whenever the file is there.
+INDICATORS_DDL = """
+CREATE TABLE "public"."indicators" (
+  "indicator_id" text NOT NULL,
+  "opened_at" timestamptz NOT NULL,
+  "detector" text NOT NULL,
+  "asset_id" text NULL,
+  "source" text NULL,
+  "owning_tier" text NOT NULL,
+  "left_side" jsonb NOT NULL,
+  "right_side" jsonb NOT NULL,
+  "closed_at" timestamptz NULL,
+  "count" bigint NOT NULL,
+  "originator_nation" text NOT NULL,
+  "releasable_to" text[] NOT NULL,
+  "label_key" text NULL,
+  "label" jsonb NULL,
+  "body_sha256" text NOT NULL,
+  "updated_at" timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY ("indicator_id", "opened_at"),
+  CONSTRAINT "indicators_label_key_form" CHECK ("label_key" IS NULL OR "label_key" ~ '^lk1:[0-9a-f]{64}$'),
+  CONSTRAINT "indicators_label_pair" CHECK (("label_key" IS NULL) = ("label" IS NULL)),
+  CONSTRAINT "indicators_names_not_empty" CHECK ("indicator_id" <> '' AND "detector" <> '' AND "owning_tier" <> ''),
+  CONSTRAINT "indicators_subject" CHECK (("asset_id" IS NULL OR "asset_id" <> '') AND ("source" IS NULL OR "source" <> '') AND ("asset_id" IS NOT NULL OR "source" IS NOT NULL)),
+  CONSTRAINT "indicators_sides_are_objects" CHECK (jsonb_typeof("left_side") = 'object' AND jsonb_typeof("right_side") = 'object'),
+  CONSTRAINT "indicators_count_at_least_one" CHECK ("count" >= 1),
+  CONSTRAINT "indicators_closed_not_before_opened" CHECK ("closed_at" IS NULL OR "closed_at" >= "opened_at")
+);
+CREATE INDEX "idx_indicators_asset_id" ON "public"."indicators" ("asset_id");
+CREATE INDEX "idx_indicators_label_key" ON "public"."indicators" ("label_key");
+CREATE TABLE "public"."indicators_withheld" (
+  "body_sha256" text NOT NULL,
+  "stage" text NOT NULL,
+  "reason" text NOT NULL,
+  "indicator_id" text NOT NULL DEFAULT '',
+  "detector" text NOT NULL DEFAULT '',
+  "asset_id" text NOT NULL DEFAULT '',
+  "source" text NOT NULL DEFAULT '',
+  "opened_at" timestamptz NULL,
+  "body" jsonb NOT NULL,
+  "owning_tier" text NOT NULL DEFAULT '',
+  "first_seen_at" timestamptz NOT NULL DEFAULT now(),
+  "last_seen_at" timestamptz NOT NULL DEFAULT now(),
+  "times_seen" bigint NOT NULL DEFAULT 1,
+  PRIMARY KEY ("body_sha256", "stage", "reason")
+);
+CREATE INDEX "idx_indicators_withheld_indicator_id" ON "public"."indicators_withheld" ("indicator_id");
+"""
+
+
 def _migration_path() -> Path:
-    """The stack repository's migration file. PROJECTOR_TEST_STACK_DIR names the
-    stack checkout; unset, a sibling folder called `stack` next to this
-    repository's root is tried."""
+    """The stack repository's migration file: under PROJECTOR_TEST_STACK_DIR
+    when that is set, otherwise in the `openddil-stack` folder beside this
+    repository."""
     base = os.environ.get("PROJECTOR_TEST_STACK_DIR")
-    root = Path(base) if base else Path(__file__).resolve().parents[2].parent / "stack"
+    root = Path(base) if base else Path(__file__).resolve().parents[3] / "openddil-stack"
     return root / "schema" / "migrations" / MIGRATION_NAME
+
+
+def _ddl_words(sql: str) -> list[str]:
+    """The statements that create something, comments and layout removed."""
+    code = re.sub(r"--[^\n]*", "", sql)
+    stmts = [" ".join(x.split()) for x in code.split(";")]
+    return [x for x in stmts if x.startswith("CREATE ")]
+
+
+def test_the_copied_ddl_is_the_stack_migration_when_that_file_is_there():
+    path = _migration_path()
+    if not path.is_file():
+        pytest.skip(f"{MIGRATION_NAME} is not in the stack checkout beside this repository")
+    assert _ddl_words(INDICATORS_DDL) == _ddl_words(path.read_text(encoding="utf-8"))
+    assert len(_ddl_words(INDICATORS_DDL)) == 5
 
 
 def _require_dsn() -> str:
@@ -818,21 +887,10 @@ def _require_dsn() -> str:
     pytest.skip("PROJECTOR_TEST_PG_DSN unset; real-Postgres indicators test not run")
 
 
-def _migration_sql() -> str:
-    path = _migration_path()
-    if not path.is_file():
-        msg = f"{MIGRATION_NAME} not found at {path}; set PROJECTOR_TEST_STACK_DIR"
-        if os.environ.get("CI"):
-            pytest.fail(msg)
-        pytest.skip(msg)
-    return path.read_text(encoding="utf-8")
-
-
 @pytest.fixture
 async def pool():
     import asyncpg
     dsn = _require_dsn()
-    sql = _migration_sql()
     schema = f"ind_test_{uuid.uuid4().hex[:12]}"
     admin = await asyncpg.connect(dsn)
     await admin.execute(f'CREATE SCHEMA "{schema}"')
@@ -840,7 +898,7 @@ async def pool():
     p = PostgresPool(f"{dsn}{sep}search_path={schema}")
     await p.connect()
     async with p._pool.acquire() as conn:
-        await conn.execute(sql.replace('"public".', ""))
+        await conn.execute(INDICATORS_DDL.replace('"public".', ""))
     try:
         yield p
     finally:
