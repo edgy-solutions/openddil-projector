@@ -10,7 +10,7 @@ counted, logged `conflict` and the stored row never changes. The body hash is
 Wire shape (JSON): `episode_id`, `detected_at_ns`, `asset_id`, `component`,
 `fault_code`, `cleared_at_ns`, `cleared_by`, `resolution`, `sources` [..],
 `baseline_id`, `mod_compliance` [..], `originator_nation`, `releasable_to`
-[..] ([] = released to no other nation), `edge_id`, `region_id`, and two
+[..] ([] = released to no other nation), `edge_id`, `region_id`, and three
 optional keys, `condition_ref`, `usage_at_open` and `usage_at_close`, each a
 JSON object stored as given (the handler does not look inside).
 `usage_at_close` is the usage read when the episode closed. Absent means
