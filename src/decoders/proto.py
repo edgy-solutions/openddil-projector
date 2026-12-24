@@ -20,8 +20,22 @@ from google.protobuf.json_format import MessageToDict
 from google.protobuf.message import DecodeError as _PbDecodeError
 
 
+DECODE_KINDS = frozenset({
+    "no_value", "not_json", "not_object", "missing_attribute",
+    "not_proto", "no_proto_module", "proto_import_failed", "unspecified",
+})
+
+
 class DecodeError(Exception):
-    """Raised when a message cannot be decoded. Caller logs-and-skips."""
+    """Raised when a message cannot be decoded. Caller logs-and-skips.
+
+    `kind` is a fixed word from DECODE_KINDS naming the raise site. It is
+    what the caller may log and count; the message text may quote the record.
+    """
+
+    def __init__(self, message: str = "", *, kind: str = "unspecified") -> None:
+        super().__init__(message)
+        self.kind = kind
 
 
 # Map a fully-qualified proto message name to (module_path, class_name).
@@ -70,7 +84,8 @@ class ProtoDecoder:
         if message_name not in _MESSAGE_MODULES:
             raise DecodeError(
                 f"no proto module registered for '{message_name}' — "
-                f"add it to _MESSAGE_MODULES in decoders/proto.py"
+                f"add it to _MESSAGE_MODULES in decoders/proto.py",
+                kind="no_proto_module",
             )
         module_path, class_name = _MESSAGE_MODULES[message_name]
         try:
@@ -78,7 +93,8 @@ class ProtoDecoder:
         except ImportError as exc:  # pragma: no cover - import-time wiring
             raise DecodeError(
                 f"cannot import '{module_path}' — is openddil-contracts "
-                f"gen/python on PYTHONPATH? ({exc})"
+                f"gen/python on PYTHONPATH? ({exc})",
+                kind="proto_import_failed",
             ) from exc
         self.message_name = message_name
         self._message_cls = getattr(module, class_name)
@@ -86,12 +102,12 @@ class ProtoDecoder:
     def decode(self, raw: bytes) -> dict[str, Any]:
         """Parse raw bytes into a dict. Raises DecodeError on bad bytes."""
         if raw is None:
-            raise DecodeError("message value is None (tombstone?)")
+            raise DecodeError("message value is None (tombstone?)", kind="no_value")
         msg = self._message_cls()
         try:
             msg.ParseFromString(raw)
         except _PbDecodeError as exc:
-            raise DecodeError(f"not valid {self.message_name}: {exc}") from exc
+            raise DecodeError(f"not valid {self.message_name}: {exc}", kind="not_proto") from exc
         # preserving_proto_field_name keeps snake_case keys so handlers map
         # cleanly onto snake_case Postgres columns. including_default_value_
         # fields is intentionally OFF — absent fields stay absent so the

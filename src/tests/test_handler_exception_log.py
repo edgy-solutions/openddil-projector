@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+import decoders
 import main
 from config import Mapping
 from decoders import DecodeError
@@ -121,6 +122,7 @@ def test_source_does_not_pass_exc_to_handler_error_logs():
 # -- decode errors and skipped writes ---------------------------------------
 
 DECODE_MARKER = "MARKER-55c1-record-text"
+REAL_MARKER = "MARKER-9d2e-record-text"
 
 
 @pytest.fixture
@@ -147,7 +149,7 @@ def _decode_worker(topic, texts):
 
 
 def _decode_count(topic):
-    return DECODE_ERRORS.labels(topic=topic, reason="DecodeError")._value.get()
+    return DECODE_ERRORS.labels(topic=topic, reason="unspecified")._value.get()
 
 
 def _assert_no_text(caplog, marker):
@@ -168,14 +170,14 @@ def test_decode_error_logs_topic_and_type_only(clean_decode_reasons, caplog):
     warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
     assert len(warnings) == 1
     assert "decode-topic-a" in warnings[0]
-    assert "DecodeError" in warnings[0]
+    assert "unspecified" in warnings[0]
     assert "(logged once)" in warnings[0]
     assert _decode_count("decode-topic-a") == before + 1
     for sig in main._logged_decode_reasons:
         assert all(DECODE_MARKER not in part for part in sig)
 
 
-def test_decode_error_logged_once_per_topic_and_type(clean_decode_reasons, caplog):
+def test_decode_error_logged_once_per_topic_and_kind(clean_decode_reasons, caplog):
     before_a = _decode_count("decode-topic-b")
     before_c = _decode_count("decode-topic-c")
     worker_b = _decode_worker("decode-topic-b", ["first text", "second text"])
@@ -193,34 +195,150 @@ def test_decode_error_logged_once_per_topic_and_type(clean_decode_reasons, caplo
     assert _decode_count("decode-topic-c") == before_c + 1
 
 
-class _OtherDecodeError(DecodeError):
-    pass
-
-
-def test_a_second_decode_error_type_on_one_topic_gets_its_own_line(
-        clean_decode_reasons, caplog):
+def _real_worker(topic, decode, pending):
     worker = main.ConsumerWorker.__new__(main.ConsumerWorker)
     worker.mapping = Mapping(
-        topic="decode-topic-d", handler="my_handler", table="tbl_x",
-        consumer_group="g", decode_as="json", mode="upsert")
-    pending = [DecodeError("first text"), _OtherDecodeError("second text"),
-               _OtherDecodeError("third text")]
+        topic=topic, handler="my_handler", table="t", consumer_group="g",
+        decode_as="json", mode="upsert")
+    worker._pool = object()
+    worker._decode = decode
+    worker._handler = lambda key, decoded: None
+    return worker
 
-    def _decode(raw):
-        raise pending.pop(0)
 
-    worker._decode = _decode
+class _Raw:
+    def __init__(self, value):
+        self._value = value
+
+    def value(self):
+        return self._value
+
+    def key(self):
+        return b"asset-a"
+
+
+def _send(worker, values, caplog):
     with caplog.at_level(logging.DEBUG):
-        for _ in range(3):
-            asyncio.run(worker._persist(_Msg()))
-    warnings = [r.getMessage() for r in caplog.records
-                if r.levelno == logging.WARNING]
+        for value in values:
+            asyncio.run(worker._persist(_Raw(value)))
+    return [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+
+
+def _kind_count(topic, kind):
+    return DECODE_ERRORS.labels(topic=topic, reason=kind)._value.get()
+
+
+def test_a_second_kind_of_failure_on_one_topic_gets_its_own_line(
+        clean_decode_reasons, caplog):
+    topic = "decode-topic-d"
+    kinds = ["not_json", "not_object", "no_value"]
+    before = {k: _kind_count(topic, k) for k in kinds}
+    worker = _real_worker(topic, decoders.decode_json, None)
+    values = [
+        ("{" + REAL_MARKER + " one").encode(),
+        b"[1, 2]",
+        ("{" + REAL_MARKER + " two, different").encode(),
+        None,
+    ]
+    warnings = _send(worker, values, caplog)
+    assert len(warnings) == 3
+    for line, kind in zip(warnings, kinds):
+        assert topic in line
+        assert kind in line
+    assert main._logged_decode_reasons == {(topic, k) for k in kinds}
+    assert _kind_count(topic, "not_json") == before["not_json"] + 2
+    assert _kind_count(topic, "not_object") == before["not_object"] + 1
+    assert _kind_count(topic, "no_value") == before["no_value"] + 1
+    _assert_no_text(caplog, REAL_MARKER)
+
+
+def test_cloudevent_kinds_are_told_apart_on_one_topic(clean_decode_reasons, caplog):
+    topic = "decode-topic-ce"
+    worker = _real_worker(topic, decoders.decode_cloudevent, None)
+    warnings = _send(worker, [
+        ('{"id": "' + REAL_MARKER + '"}').encode(),
+        ("{" + REAL_MARKER).encode(),
+    ], caplog)
     assert len(warnings) == 2
-    assert "DecodeError" in warnings[0] and "_OtherDecodeError" not in warnings[0]
-    assert "_OtherDecodeError" in warnings[1]
-    assert all("text" not in w for w in warnings)
-    assert ("decode-topic-d", "DecodeError") in main._logged_decode_reasons
-    assert ("decode-topic-d", "_OtherDecodeError") in main._logged_decode_reasons
+    assert "missing_attribute" in warnings[0]
+    assert "not_json" in warnings[1]
+    _assert_no_text(caplog, REAL_MARKER)
+
+
+def test_proto_garbage_and_none_are_told_apart_on_one_topic(
+        clean_decode_reasons, caplog):
+    name = "openddil.configuration.v1.AsMaintainedConfiguration"
+    try:
+        decoder = decoders.ProtoDecoder(name)
+    except DecodeError:
+        pytest.skip("openddil-contracts gen/python not on PYTHONPATH")
+    topic = "decode-topic-proto"
+    garbage = b"\xff\xfe\xfd\xfc this is not protobuf at all \x00\x01"
+    try:
+        decoder.decode(garbage)
+    except DecodeError:
+        pass
+    else:
+        pytest.skip("no garbage bytes fail to parse for this message type")
+    worker = _real_worker(topic, decoder.decode, None)
+    warnings = _send(worker, [garbage, None], caplog)
+    assert len(warnings) == 2
+    assert "not_proto" in warnings[0]
+    assert "no_value" in warnings[1]
+
+
+def test_a_decode_error_with_no_kind_is_unspecified(clean_decode_reasons, caplog):
+    topic = "decode-topic-u"
+    before = _kind_count(topic, "unspecified")
+    worker = _decode_worker(topic, ["a " + DECODE_MARKER, "b"])
+    warnings = _send(worker, [b"x", b"y"], caplog)
+    assert len(warnings) == 1
+    assert "unspecified" in warnings[0]
+    assert main._logged_decode_reasons == {(topic, "unspecified")}
+    assert _kind_count(topic, "unspecified") == before + 2
+    _assert_no_text(caplog, DECODE_MARKER)
+
+
+def test_a_kind_outside_the_fixed_set_is_unspecified(clean_decode_reasons, caplog):
+    topic = "decode-topic-v"
+    bad = "KIND-" + DECODE_MARKER + "-" + "z" * 100
+    before = _kind_count(topic, "unspecified")
+
+    def decode(raw):
+        exc = DecodeError("text")
+        exc.kind = bad
+        raise exc
+
+    worker = _real_worker(topic, decode, None)
+    warnings = _send(worker, [b"x"], caplog)
+    assert len(warnings) == 1
+    assert "unspecified" in warnings[0]
+    _assert_no_text(caplog, DECODE_MARKER)
+    assert main._logged_decode_reasons == {(topic, "unspecified")}
+    assert _kind_count(topic, "unspecified") == before + 1
+    labels = {s.labels.get("reason") for m in DECODE_ERRORS.collect() for s in m.samples}
+    assert bad not in labels
+
+
+@pytest.mark.parametrize("bad", [None, 7, ["not_json"], {"not_json": 1}],
+                         ids=["none", "int", "list", "dict"])
+def test_a_kind_that_is_not_a_string_is_unspecified(bad, clean_decode_reasons, caplog):
+    """An unhashable kind must not raise out of the decode-error branch."""
+    topic = "decode-topic-w"
+    before = _kind_count(topic, "unspecified")
+
+    def decode(raw):
+        exc = DecodeError("text " + DECODE_MARKER)
+        exc.kind = bad
+        raise exc
+
+    worker = _real_worker(topic, decode, None)
+    warnings = _send(worker, [b"x"], caplog)
+    assert len(warnings) == 1
+    assert "unspecified" in warnings[0]
+    _assert_no_text(caplog, DECODE_MARKER)
+    assert main._logged_decode_reasons == {(topic, "unspecified")}
+    assert _kind_count(topic, "unspecified") == before + 1
 
 
 class _Write:
@@ -295,3 +413,10 @@ def test_source_does_not_pass_exc_to_decode_and_write_logs():
         assert not re.search(r"\bexc\b(?!\s*\.)", call.replace("type(exc)", "")), call
         assert "exc_info" not in call
     assert "str(exc)" not in text.split("async def _persist", 1)[1].split("async def run", 1)[0]
+
+
+def test_source_decode_block_uses_the_kind_not_the_class_name():
+    text = Path(main.__file__).read_text(encoding="utf-8")
+    block = text.split("except DecodeError as exc:", 1)[1].split("return", 1)[0]
+    assert "type(exc).__name__" not in block
+    assert "DECODE_KINDS" in block

@@ -116,3 +116,73 @@ def test_proto_decoder_roundtrips_a_real_message():
     out = dec.decode(msg.SerializeToString())
     assert out["asset_id"] == "USA-ARMY-1HBCT-M1A2-4773"
     assert out["baseline_id"] == "M1A2-SEPv3-Baseline-2024.2"
+
+
+# -- every raise site sets a fixed kind word ---------------------------------
+
+_PROTO_NAME = "openddil.configuration.v1.AsMaintainedConfiguration"
+_GARBAGE = b"\xff\xfe\xfd\xfc this is not protobuf at all \x00\x01"
+
+
+def _ce_missing():
+    return decode_cloudevent(json.dumps({"id": "ce-1", "source": "cm"}).encode())
+
+
+def _proto_garbage():
+    return ProtoDecoder(_PROTO_NAME).decode(_GARBAGE)
+
+
+def _proto_none():
+    return ProtoDecoder(_PROTO_NAME).decode(None)
+
+
+def _proto_unregistered():
+    return ProtoDecoder("openddil.bogus.v1.NotAThing")
+
+
+_needs_contracts = pytest.mark.skipif(
+    not _contracts_available(),
+    reason="openddil-contracts gen/python not on PYTHONPATH",
+)
+
+KIND_SITES = [
+    pytest.param(lambda: decode_json(None), "no_value", id="json-none"),
+    pytest.param(lambda: decode_json(b"{nope"), "not_json", id="json-not-json"),
+    pytest.param(lambda: decode_json(b"\xff\xfe"), "not_json", id="json-not-utf8"),
+    pytest.param(lambda: decode_json(b"[1]"), "not_object", id="json-not-object"),
+    pytest.param(lambda: decode_cloudevent(None), "no_value", id="ce-none"),
+    pytest.param(lambda: decode_cloudevent(b"{nope"), "not_json", id="ce-not-json"),
+    pytest.param(lambda: decode_cloudevent(b"[1]"), "not_object", id="ce-not-object"),
+    pytest.param(_ce_missing, "missing_attribute", id="ce-missing"),
+    pytest.param(_proto_unregistered, "no_proto_module", id="proto-unregistered"),
+    pytest.param(_proto_garbage, "not_proto", id="proto-garbage",
+                 marks=_needs_contracts),
+    pytest.param(_proto_none, "no_value", id="proto-none", marks=_needs_contracts),
+]
+
+
+@pytest.mark.parametrize("call,kind", KIND_SITES)
+def test_every_raise_site_sets_its_kind(call, kind):
+    with pytest.raises(DecodeError) as exc_info:
+        call()
+    assert exc_info.value.kind == kind
+
+
+def test_proto_import_failure_sets_its_kind(monkeypatch):
+    import decoders.proto as proto_mod
+
+    def boom(name):
+        raise ImportError("cannot import")
+
+    monkeypatch.setattr(proto_mod.importlib, "import_module", boom)
+    with pytest.raises(DecodeError) as exc_info:
+        ProtoDecoder(_PROTO_NAME)
+    assert exc_info.value.kind == "proto_import_failed"
+
+
+def test_default_kind_is_unspecified_and_used_kinds_are_declared():
+    import decoders
+
+    assert DecodeError("x").kind == "unspecified"
+    used = {p.values[1] for p in KIND_SITES} | {"proto_import_failed", "unspecified"}
+    assert used == set(decoders.DECODE_KINDS)

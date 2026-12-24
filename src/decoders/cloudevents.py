@@ -27,21 +27,23 @@ def decode_cloudevent(raw: bytes) -> dict[str, Any]:
     best-effort `severity` extracted from `data` if present).
     """
     if raw is None:
-        raise DecodeError("message value is None (tombstone?)")
+        raise DecodeError("message value is None (tombstone?)", kind="no_value")
     try:
         envelope = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise DecodeError(f"not valid JSON: {exc}") from exc
+        raise DecodeError(f"not valid JSON: {exc}", kind="not_json") from exc
 
     if not isinstance(envelope, dict):
         raise DecodeError(
-            f"CloudEvent envelope is {type(envelope).__name__}, expected object"
+            f"CloudEvent envelope is {type(envelope).__name__}, expected object",
+            kind="not_object",
         )
 
     missing = [attr for attr in _REQUIRED if not envelope.get(attr)]
     if missing:
         raise DecodeError(
-            f"CloudEvent missing required attribute(s): {', '.join(missing)}"
+            f"CloudEvent missing required attribute(s): {', '.join(missing)}",
+            kind="missing_attribute",
         )
 
     return envelope

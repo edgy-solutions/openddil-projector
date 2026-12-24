@@ -31,6 +31,7 @@ from confluent_kafka import Consumer, KafkaError, TopicPartition
 from config import NEVER_PRUNED_TABLES, Config, Mapping, load_config
 from edge_assignment import configure_from_config as configure_edge_assignment
 from decoders import (
+    DECODE_KINDS,
     DecodeError,
     ProtoDecoder,
     decode_cloudevent,
@@ -79,7 +80,7 @@ BATCH_MAX_MESSAGES = int(os.getenv("BATCH_MAX_MESSAGES", "500"))
 BATCH_MAX_WAIT_MS = int(os.getenv("BATCH_MAX_WAIT_MS", "200"))
 
 # Schema-drift logging: log an unknown decode-failure reason once per
-# (topic, exception type), not on every message.
+# (topic, kind), not on every message.
 _logged_decode_reasons: set[tuple[str, str]] = set()
 
 
@@ -183,7 +184,9 @@ class ConsumerWorker:
         try:
             decoded = self._decode(raw)
         except DecodeError as exc:
-            reason = type(exc).__name__
+            reason = getattr(exc, "kind", None)
+            if not isinstance(reason, str) or reason not in DECODE_KINDS:
+                reason = "unspecified"
             sig = (topic, reason)
             if sig not in _logged_decode_reasons:
                 _logged_decode_reasons.add(sig)
