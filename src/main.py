@@ -47,6 +47,7 @@ from handlers.asset_element_telemetry import (
     configure as configure_element_state,
 )
 from link_monitor import link_monitor_enabled, link_monitor_loop
+from time_regression import note_written
 from handlers.base import refuse_row
 from metrics import (
     BAND_ROWS_REFUSED,
@@ -232,6 +233,7 @@ class ConsumerWorker:
                        f"type={row_type} subject={write.labels_from_record}")
             return
         UPSERTS.labels(table=write.table).inc()
+        note_written(write)
 
     async def run(self) -> None:
         loop = asyncio.get_running_loop()
