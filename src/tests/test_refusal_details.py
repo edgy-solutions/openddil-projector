@@ -448,9 +448,11 @@ def test_main_unhashable_type_does_not_raise(monkeypatch, rec):
                      row={"type": [MARK2]}, labels_from_record=MARK)
 
     worker = _worker(_AnswerPool("no_label_record"), handler)
-    try:
-        asyncio.run(worker._persist(_Msg(_event("x", "y"))))
-    except TypeError:
-        # The counter line itself is outside this change.
-        pytest.skip("counter label rejects a list type")
-    rec.check("no_label_record", absent=(MARK, MARK2))
+    asyncio.run(worker._persist(_Msg(_event("x", "y"))))
+    rec.check("no_label_record", absent=(MARK, MARK2),
+              present=("type", _shape([MARK2]), _shape(MARK)))
+
+
+def test_band_row_types_are_the_types_the_handler_labels_from_the_record():
+    from handlers.tactical_events import RECORD_LABELLED_TYPES
+    assert set(metrics.BAND_ROW_TYPES) == set(RECORD_LABELLED_TYPES)
