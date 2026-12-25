@@ -20,13 +20,14 @@ from .proto import DecodeError
 def decode_json(raw: bytes) -> dict[str, Any]:
     """Parse a raw JSON object into a dict."""
     if raw is None:
-        raise DecodeError("message value is None (tombstone?)")
+        raise DecodeError("message value is None (tombstone?)", kind="no_value")
     try:
         obj = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise DecodeError(f"not valid JSON: {exc}") from exc
+        raise DecodeError(f"not valid JSON: {exc}", kind="not_json") from exc
     if not isinstance(obj, dict):
         raise DecodeError(
-            f"JSON payload is {type(obj).__name__}, expected object"
+            f"JSON payload is {type(obj).__name__}, expected object",
+            kind="not_object",
         )
     return obj

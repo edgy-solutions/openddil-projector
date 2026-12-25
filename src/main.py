@@ -31,6 +31,7 @@ from confluent_kafka import Consumer, KafkaError, TopicPartition
 from config import NEVER_PRUNED_TABLES, Config, Mapping, load_config
 from edge_assignment import configure_from_config as configure_edge_assignment
 from decoders import (
+    DECODE_KINDS,
     DecodeError,
     ProtoDecoder,
     decode_cloudevent,
@@ -79,8 +80,19 @@ BATCH_MAX_MESSAGES = int(os.getenv("BATCH_MAX_MESSAGES", "500"))
 BATCH_MAX_WAIT_MS = int(os.getenv("BATCH_MAX_WAIT_MS", "200"))
 
 # Schema-drift logging: log an unknown decode-failure reason once per
-# (topic, reason), not on every message.
+# (topic, kind), not on every message.
 _logged_decode_reasons: set[tuple[str, str]] = set()
+
+
+def _exception_shape(exc: BaseException) -> str:
+    """The exception's type name, plus its cause's type name when it has one.
+    Never the text: that can quote the value that failed."""
+    name = type(exc).__name__
+    cause = exc.__cause__
+    if cause is None:
+        return name
+    return f"{name} from {type(cause).__name__}"
+
 
 # Same discipline for partition-level Kafka errors: once per
 # (topic, error-code). UNKNOWN_TOPIC_OR_PART otherwise repeats on every
@@ -172,11 +184,13 @@ class ConsumerWorker:
         try:
             decoded = self._decode(raw)
         except DecodeError as exc:
-            reason = type(exc).__name__
-            sig = (topic, str(exc)[:80])
+            reason = getattr(exc, "kind", None)
+            if not isinstance(reason, str) or reason not in DECODE_KINDS:
+                reason = "unspecified"
+            sig = (topic, reason)
             if sig not in _logged_decode_reasons:
                 _logged_decode_reasons.add(sig)
-                log.warning("decode error on %s: %s (logged once)", topic, exc)
+                log.warning("decode error on %s: %s (logged once)", topic, reason)
             DECODE_ERRORS.labels(topic=topic, reason=reason).inc()
             return
 
@@ -191,7 +205,7 @@ class ConsumerWorker:
                 await self._handler(key, decoded, self._pool)
             except Exception as exc:  # noqa: BLE001 - handler bug must not crash consumer
                 log.error("custom handler %s raised on %s: %s",
-                          self.mapping.handler, topic, exc)
+                          self.mapping.handler, topic, type(exc).__name__)
                 DECODE_ERRORS.labels(topic=topic, reason="handler_exception").inc()
             return
 
@@ -199,7 +213,7 @@ class ConsumerWorker:
             write = self._handler(key, decoded)
         except Exception as exc:  # noqa: BLE001 - handler bug must not crash consumer
             log.error("handler %s raised on %s: %s",
-                      self.mapping.handler, topic, exc)
+                      self.mapping.handler, topic, type(exc).__name__)
             DECODE_ERRORS.labels(topic=topic, reason="handler_exception").inc()
             return
 
@@ -212,7 +226,8 @@ class ConsumerWorker:
         except PostgresWriteError as exc:
             # Non-retryable (constraint violation, bad data). Log-and-skip;
             # transient errors are retried inside execute() and never reach here.
-            log.error("postgres write skipped for %s: %s", write.table, exc)
+            shape = _exception_shape(exc)
+            log.error("postgres write skipped for %s: %s", write.table, shape)
             POSTGRES_ERRORS.labels(operation=f"write:{write.table}").inc()
             return
         if write.mode == "update" and rows_affected == 0:

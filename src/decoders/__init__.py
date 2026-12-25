@@ -10,8 +10,8 @@ Three kinds, selected per topic via the `decode_as` config field:
 All are schema-drift tolerant: an unrecognized field or a parse failure is
 surfaced as a `DecodeError` the caller logs-and-skips, never a crash.
 """
-from .proto import DecodeError, ProtoDecoder
+from .proto import DECODE_KINDS, DecodeError, ProtoDecoder
 from .cloudevents import decode_cloudevent
 from .json_raw import decode_json
 
-__all__ = ["DecodeError", "ProtoDecoder", "decode_cloudevent", "decode_json"]
+__all__ = ["DECODE_KINDS", "DecodeError", "ProtoDecoder", "decode_cloudevent", "decode_json"]
