@@ -65,6 +65,7 @@ from metrics import (
 from persistence import Write
 
 from .base import now_utc, refuse_row, resolve_origin_or_derive
+from .base import value_shape
 
 log = logging.getLogger("projector.element_state")
 
@@ -410,7 +411,9 @@ async def handle(key: str, decoded: dict[str, Any], pool: Any) -> None:
 
     if not labels:
         reason = "no_label_record" if record_labels is None else "label_record_unlabelled"
-        refuse_row(HANDLER_LABEL, reason, f"asset_id={asset_id}")
+        refuse_row(HANDLER_LABEL, reason,
+                   "asset_id: expected an asset with labels in this tier's "
+                   f"label record, got {value_shape(asset_id)}")
         ELEMENT_WRITES_REFUSED.labels(reason=reason).inc()
         return
     restamp = st.stamped_labels is not None and labels != st.stamped_labels

@@ -22,6 +22,7 @@ from persistence import Write
 
 from .base import (parse_timestamp, refuse_row, releasability_from,
                    resolve_provenance_from_top_level)
+from .base import value_shape
 
 TABLE = "tactical_events"
 
@@ -82,8 +83,18 @@ def handle(key: str, decoded: dict[str, Any]) -> Write | None:
     # claim something the message never said.
     asset_subject = decoded.get("subject") or key or ""
     if not asset_subject:
+        # The detail gives shapes only: no id, no subject, no key, and the
+        # type word only when it is one of the fixed band words.
+        event_type = decoded.get("type")
+        type_word = (event_type
+                     if isinstance(event_type, str)
+                     and event_type in RECORD_LABELLED_TYPES
+                     else value_shape(event_type))
         refuse_row("tactical_events", "empty subject",
-                   f"type={decoded.get('type', '?')} id={event_id}")
+                   "subject: expected a non-empty value, got "
+                   f"{value_shape(decoded.get('subject'))}; key: expected a "
+                   f"non-empty value in its place, got {value_shape(key)}; "
+                   f"type: {type_word}")
         return None
     data = decoded.get("data") if isinstance(decoded.get("data"), dict) else {}
     labelled_at_tier = decoded.get("type") in RECORD_LABELLED_TYPES

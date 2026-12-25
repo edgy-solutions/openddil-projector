@@ -41,6 +41,7 @@ from effector_declared_load import DeclaredLoadConfigError, load_declared_load
 from effector_sweep import effector_sweep_loop
 from munition_track_sweep import munition_track_sweep_loop
 from handlers import get_handler
+from handlers.base import value_shape
 from handlers.asset_element_telemetry import (
     ENV_VAR as ELEMENT_STATE_ENV,
     ElementStateConfigError,
@@ -49,6 +50,7 @@ from handlers.asset_element_telemetry import (
 from link_monitor import link_monitor_enabled, link_monitor_loop
 from handlers.base import refuse_row
 from metrics import (
+    BAND_ROW_TYPES,
     BAND_ROWS_REFUSED,
     DECODE_ERRORS,
     MESSAGES_CONSUMED,
@@ -228,8 +230,14 @@ class ConsumerWorker:
             # not a UPSERT. refuse_row rate-limits its own WARN.
             row_type = write.row.get("type", "")
             BAND_ROWS_REFUSED.labels(type=row_type, reason=rows_affected).inc()
+            type_word = (row_type
+                         if isinstance(row_type, str)
+                         and row_type in BAND_ROW_TYPES
+                         else value_shape(row_type))
             refuse_row(write.table, rows_affected,
-                       f"type={row_type} subject={write.labels_from_record}")
+                       f"type: {type_word}; subject: expected an asset with "
+                       f"labels in this tier's label record, got "
+                       f"{value_shape(write.labels_from_record)}")
             return
         UPSERTS.labels(table=write.table).inc()
 
