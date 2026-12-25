@@ -193,6 +193,16 @@ ELEMENT_UNDECLARED_KIND = Counter(
     ["layer_name"],
 )
 
+TIME_REGRESSION_SAMPLES = Counter(
+    "projector_time_regression_samples_total",
+    "Latest-state sample writes compared with the last sample time this "
+    "process wrote for the asset, by outcome",
+    ["outcome"],
+)
+for _outcome in ("newer", "equal", "older", "nothing_stored",
+                 "no_sample_time", "table_full", "error"):
+    TIME_REGRESSION_SAMPLES.labels(outcome=_outcome)
+
 
 def start_metrics_server() -> int:
     """Start the Prometheus HTTP endpoint. Returns the port it bound."""
