@@ -38,7 +38,10 @@ GOLDEN_WITHHELD_SHA256 = "68bee17ae03e4bdd02a935c1f6d86ca2a2dae91bc1c90f24c63293
 GOLDEN_CONTEXT = Path(__file__).parent / "golden" / "failure_episode_record_with_context.json"
 GOLDEN_CONTEXT_SHA256 = "46010454f601303fd3b0cc216efa2fb40c9e36925ddb671252c11a81d0d28b3f"
 GOLDEN_CONTEXT_BODY_SHA256 = "a96aae4011fd821731555fbef2d6cf5766d9e615cafdddb489dc4da0736a8f70"
-CONTEXT_COLUMNS = ("condition_ref", "usage_at_open")
+# CONTRACT COPY of cm-service src/tests/golden/failure_episode_record_with_close_usage.json.
+GOLDEN_CLOSE = Path(__file__).parent / "golden" / "failure_episode_record_with_close_usage.json"
+GOLDEN_CLOSE_SHA256 = "36590d95087439550b0739c8932045ce79a74d68f37d0b0d648d9acd94abfe9c"
+CONTEXT_COLUMNS = ("condition_ref", "usage_at_open", "usage_at_close")
 GOLDEN_SHA256 = "cc42f7199b7ca7a4f1f3f2a034075a935ec9e406063afeeedacc6e516a6dbfbb"
 # body_sha256 of the golden record: canonical JSON, sorted keys, no spaces.
 GOLDEN_BODY_SHA256 = "592552ae855a014217e36bd84adfe2f3e5762cbffa51c03dea8661b8f8681f87"
@@ -68,6 +71,7 @@ CREATE TABLE "public"."failure_episodes" (
   "updated_at" timestamptz NOT NULL DEFAULT now(),
   "condition_ref" jsonb NULL,
   "usage_at_open" jsonb NULL,
+  "usage_at_close" jsonb NULL,
   PRIMARY KEY ("episode_id", "detected_at")
 );
 """
@@ -98,6 +102,11 @@ def golden() -> dict:
 
 def golden_context() -> dict:
     return json.loads(GOLDEN_CONTEXT.read_bytes())
+
+
+def golden_full() -> dict:
+    """The service's own record with all three keys: the with-context record plus usage_at_close."""
+    return json.loads(GOLDEN_CLOSE.read_bytes())
 
 
 def rec(n: int) -> dict:
@@ -168,13 +177,30 @@ def test_context_golden_is_the_contract_copy():
 
 
 def test_migration_columns_parsed():
-    assert len(MIGRATION_COLUMNS) == 21 and MIGRATION_COLUMNS[0] == "episode_id"
+    assert len(MIGRATION_COLUMNS) == 22 and MIGRATION_COLUMNS[0] == "episode_id"
+
+
+def test_close_golden_is_the_contract_copy_and_differs_only_by_the_close_key():
+    assert hashlib.sha256(GOLDEN_CLOSE.read_bytes()).hexdigest() == GOLDEN_CLOSE_SHA256
+    full = golden_full()
+    close = full.pop("usage_at_close")
+    assert full == golden_context()
+    assert set(close) == {"as_of_ns", "read_at_ns", "meters"}
+    assert close["as_of_ns"] == full["cleared_at_ns"]
+
+
+async def test_close_golden_stores_the_service_object_unchanged():
+    row = await written(golden_full())
+    assert row["usage_at_close"] == golden_full()["usage_at_close"]
+    assert row["usage_at_open"] == golden_context()["usage_at_open"]
+    assert row["usage_at_close"] != row["usage_at_open"]
 
 
 async def test_golden_record_one_write_every_column():
     r = await written(golden())
     assert sorted(r) == sorted(c for c in MIGRATION_COLUMNS if c not in CONTEXT_COLUMNS)
-    assert (await written(golden_context())).keys() == set(MIGRATION_COLUMNS)
+    assert (await written(golden_full())).keys() == set(MIGRATION_COLUMNS)
+    assert (await written(golden_context())).keys() == set(MIGRATION_COLUMNS) - {"usage_at_close"}
     assert r["episode_id"] == "ep-t-0001"
     assert r["detected_at"] == datetime(2023, 11, 14, 22, 15, 0, tzinfo=timezone.utc)
     assert r["cleared_at"] == datetime(2023, 11, 14, 22, 16, 40, tzinfo=timezone.utc)
@@ -204,21 +230,45 @@ async def test_record_without_the_keys_names_neither_column():
     assert r.get("condition_ref") is None and r.get("usage_at_open") is None
 
 
-@pytest.mark.parametrize("keep, drop", [("condition_ref", "usage_at_open"),
-                                        ("usage_at_open", "condition_ref")])
-async def test_one_key_names_only_that_column(keep, drop):
-    g = golden_context()
-    del g[drop]
+@pytest.mark.parametrize("keep", CONTEXT_COLUMNS)
+async def test_one_key_names_only_that_column(keep):
+    g = golden_full()
+    drop = [c for c in CONTEXT_COLUMNS if c != keep]
+    for d in drop:
+        del g[d]
     r = await written(g)
-    assert r[keep] == golden_context()[keep]
-    assert drop not in r
+    assert r[keep] == golden_full()[keep]
+    assert not any(d in r for d in drop)
+
+
+async def test_all_three_keys_store_the_close_object_and_the_wire_hash():
+    g = golden_full()
+    r = await written(g)
+    assert r["usage_at_close"] == g["usage_at_close"]
+    assert r["usage_at_close"] != g["usage_at_open"]
+    assert r["body_sha256"] == body_sha256(g)
+    assert list(r)[-3:] == ["usage_at_close", "body_sha256", "updated_at"]
+
+
+async def test_context_golden_without_close_does_not_name_the_column():
+    r = await written(golden_context())
+    assert "usage_at_close" not in r
+    sql = PostgresPool.build_failure_episode_insert_sql(list(r))
+    assert '"usage_at_close"' not in sql
+
+
+async def test_close_only_names_that_column_and_neither_other():
+    sql = PostgresPool.build_failure_episode_insert_sql(
+        list(await written({**golden(), "usage_at_close": golden_full()["usage_at_close"]})))
+    assert '"usage_at_close"' in sql
+    assert '"condition_ref"' not in sql and '"usage_at_open"' not in sql
 
 
 @pytest.mark.parametrize("field", CONTEXT_COLUMNS)
 @pytest.mark.parametrize("value", [["secret-list"], "secret-string", 12345.678, None])
 async def test_non_object_context_is_refused_and_kept(field, value, caplog):
     base_mod._refuse_last_warn.clear()  # the refusal log is rate-limited
-    r = golden_context()
+    r = golden_full()
     r[field] = value
     p = FakePool()
     with caplog.at_level(logging.WARNING):
@@ -240,11 +290,30 @@ async def test_episode_first_without_then_with_context_is_a_conflict():
     await project(p, first)
     before = dict(next(iter(p.rows.values())))
     later = dict(first)
-    later.update({k: golden_context()[k] for k in CONTEXT_COLUMNS})
+    later.update({k: golden_context()[k] for k in CONTEXT_COLUMNS[:2]})
     c0 = outcome_count("conflict")
     await project(p, later)
     assert outcome_count("conflict") == c0 + 1
     assert len(p.rows) == 1 and next(iter(p.rows.values())) == before
+
+
+async def test_episode_first_without_then_with_close_usage_is_a_conflict():
+    p = FakePool()
+    first = rec(9002)
+    await project(p, first)
+    before = dict(next(iter(p.rows.values())))
+    c0 = outcome_count("conflict")
+    await project(p, {**first, "usage_at_close": golden_full()["usage_at_close"]})
+    assert outcome_count("conflict") == c0 + 1
+    assert len(p.rows) == 1 and next(iter(p.rows.values())) == before
+
+
+async def test_record_with_all_three_keys_replay_is_a_duplicate():
+    p = FakePool()
+    await project(p, golden_full())
+    d0 = outcome_count("duplicate")
+    await project(p, golden_full())
+    assert outcome_count("duplicate") == d0 + 1 and len(p.rows) == 1
 
 
 async def test_context_record_replay_is_a_duplicate():
@@ -261,17 +330,20 @@ async def test_statement_for_a_record_without_the_keys_names_neither_column():
     sql = PostgresPool.build_failure_episode_insert_sql(list(await written(golden())))
     assert '"condition_ref"' not in sql and '"usage_at_open"' not in sql
     assert sql.count("$") == len(MIGRATION_COLUMNS) - len(CONTEXT_COLUMNS)
+    all_three = PostgresPool.build_failure_episode_insert_sql(list(await written(golden_full())))
+    assert '"usage_at_open", "usage_at_close", "body_sha256", "updated_at")' in all_three
+    assert all_three.count("$") == len(MIGRATION_COLUMNS)
     with_context = PostgresPool.build_failure_episode_insert_sql(list(await written(golden_context())))
     assert '"condition_ref", "usage_at_open", "body_sha256", "updated_at")' in with_context
-    assert with_context.count("$") == len(MIGRATION_COLUMNS)
+    assert with_context.count("$") == len(MIGRATION_COLUMNS) - 1
 
 
 async def test_pool_binds_both_objects_as_json_text():
-    row = await written(golden_context())
+    row = await written(golden_full())
     bound = dict(zip(row, PostgresPool(None)._bind_row(row)))
     for c in CONTEXT_COLUMNS:
         assert isinstance(bound[c], str), c
-        assert json.loads(bound[c]) == golden_context()[c], c
+        assert json.loads(bound[c]) == golden_full()[c], c
     assert bound["episode_id"] == row["episode_id"]
     assert bound["releasable_to"] == row["releasable_to"]
 
@@ -916,6 +988,52 @@ async def test_real_pg_store_without_the_columns(pool):
     assert (rows[0]["stage"], rows[0]["reason"], rows[0]["episode_id"]) == (
         "projector", "write_error", "ep-t-00002")
     assert json.loads(rows[0]["body"]) == with_context
+
+
+async def test_real_pg_record_with_all_three_keys_stores_the_close_object(pool):
+    g = golden_full()
+    for _ in range(2):
+        await handle("k", g, pool)
+    assert await _count(pool) == 1
+    async with pool._pool.acquire() as conn:
+        row = await conn.fetchrow('SELECT * FROM "failure_episodes"')
+        kind = await conn.fetchval(
+            'SELECT jsonb_typeof("usage_at_close") FROM "failure_episodes"')
+    assert json.loads(row["usage_at_close"]) == g["usage_at_close"]
+    assert json.loads(row["usage_at_open"]) == g["usage_at_open"]
+    assert json.loads(row["condition_ref"]) == g["condition_ref"]
+    assert kind == "object"
+    assert row["body_sha256"] == body_sha256(g)
+
+
+async def test_real_pg_record_without_the_close_key_reads_sql_null(pool):
+    await handle("k", golden_context(), pool)
+    async with pool._pool.acquire() as conn:
+        row = await conn.fetchrow(
+            'SELECT "usage_at_close" IS NULL AS c, "usage_at_open" IS NULL AS u FROM "failure_episodes"')
+    assert (row["c"], row["u"]) == (True, False)
+
+
+async def test_real_pg_store_without_the_close_column(pool):
+    """A store that has the two earlier columns and has not gained
+    usage_at_close: a record with the two earlier keys is written as before;
+    a record with the close key is not written, and is kept in the withheld
+    table as a write error, never dropped."""
+    async with pool._pool.acquire() as conn:
+        await conn.execute(
+            'ALTER TABLE "failure_episodes" DROP COLUMN "usage_at_close"')
+    await handle("k", golden_context(), pool)
+    assert await _count(pool) == 1
+    with_close = golden_full()
+    with_close["episode_id"] = "ep-t-00002"
+    await handle("k", with_close, pool)
+    assert await _count(pool) == 1
+    async with pool._pool.acquire() as conn:
+        rows = await conn.fetch('SELECT * FROM "failure_episodes_withheld"')
+    assert len(rows) == 1
+    assert (rows[0]["stage"], rows[0]["reason"], rows[0]["episode_id"]) == (
+        "projector", "write_error", "ep-t-00002")
+    assert json.loads(rows[0]["body"]) == with_close
 
 
 async def test_real_pg_conflict_keeps_the_first_row(pool):
