@@ -53,8 +53,16 @@ def handle(key: str, decoded: dict[str, Any]) -> Write | None:
                    f"{site}/{part_ref} observed_at_ns={observed_ns!r}")
         return None
     secs, rem_ns = divmod(observed_ns, 1_000_000_000)
-    observed_at = datetime.fromtimestamp(secs, tz=timezone.utc).replace(
-        microsecond=rem_ns // 1000)
+    try:
+        observed_at = datetime.fromtimestamp(secs, tz=timezone.utc).replace(
+            microsecond=rem_ns // 1000)
+    except (OverflowError, OSError, ValueError):
+        # A count of nanoseconds no datetime holds (before year 1 or after
+        # year 9999). The type is given, never the number.
+        refuse_row("parts_availability", "observed_at_out_of_range",
+                   "observed_at_ns: expected nanoseconds within years 1 to "
+                   f"9999, got {type(observed_ns).__name__}")
+        return None
 
     row: dict[str, Any] = {"site": site, "part_ref": part_ref}
     # Deliberately NOT releasability_from's omit-when-absent: an absent figure

@@ -127,7 +127,8 @@ MUNITION_TRACK_SILENT = Counter(
     "munition_track_silent_total",
     "munition_track rows the silence sweep marked silent",
 )
-for _reason in ("no_munition_urn", "no_location", "bad_sample_time"):
+for _reason in ("no_munition_urn", "no_location", "bad_sample_time",
+                "bad_munition_type"):
     MUNITION_TRACK_REFUSED.labels(reason=_reason)
 for _outcome in ("inserted", "updated", "stale", "after_terminal"):
     MUNITION_TRACK_UPSERTS.labels(outcome=_outcome)

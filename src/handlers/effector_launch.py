@@ -80,6 +80,37 @@ def terminal_state_for(detonation_result: Any) -> str:
     return _TERMINAL_MAP.get(code, "other")
 
 
+_MUNITION_TYPE_PARTS = ("kind", "domain", "country", "category",
+                        "subcategory", "specific", "extra")
+
+
+def _shape(value: Any) -> str:
+    """A value's type, and its length where it has one: never the value."""
+    if isinstance(value, (str, bytes, list, tuple, dict)):
+        return f"{type(value).__name__} of length {len(value)}"
+    return type(value).__name__
+
+
+def munition_type_problem(munition_type: Any) -> str | None:
+    """Why `munition_type_key` cannot key this value, or None when it can.
+
+    Names the member and the value's shape, never the value. It refuses
+    exactly what `munition_type_key` would raise on: a whole value that is
+    neither empty nor a mapping, and a member no whole number can be read
+    from."""
+    if munition_type and not isinstance(munition_type, dict):
+        return f"munition_type: expected a mapping, got {_shape(munition_type)}"
+    d = munition_type or {}
+    for part in _MUNITION_TYPE_PARTS:
+        value = d.get(part, 0)
+        try:
+            str(int(value))
+        except (TypeError, ValueError, OverflowError):
+            return (f"munition_type.{part}: expected a whole number, "
+                    f"got {_shape(value)}")
+    return None
+
+
 def munition_type_key(munition_type: dict[str, Any] | None) -> str:
     """The DIS 7-tuple dict (`_munition_type_dict`'s shape) ->
     "k.d.c.cat.sub.spec.extra", the dotted-tuple string the migration's
@@ -109,6 +140,13 @@ async def _handle_fire(decoded: dict[str, Any], pool: PostgresPool) -> None:
         EFFECTOR_REFUSED.labels(reason="unknown_launcher").inc()
         log.info("REFUSED Fire %s: launcher %s is not an admitted asset",
                   event_urn, launcher_urn)
+        return
+
+    # Before anything is written: a munition type that cannot be keyed is
+    # refused whole, not raised on.
+    problem = munition_type_problem(decoded.get("munition_type"))
+    if problem:
+        refuse_row("effector_launch", "bad_munition_type", problem)
         return
 
     provenance = decoded.get("provenance") or {}
@@ -153,9 +191,19 @@ async def _handle_detonation(decoded: dict[str, Any], pool: PostgresPool) -> Non
         refuse_row("effector_launch", "missing_key", "detonation with no event_urn")
         return
 
+    raw_result = decoded.get("detonation_result", 0) or 0
+    try:
+        new_result = int(raw_result)
+    except (TypeError, ValueError, OverflowError):
+        # Refused before the terminal state is read and before either write
+        # below: the launch row and the munition's track are both left as
+        # they were.
+        refuse_row("effector_launch", "bad_detonation_result",
+                   "detonation_result: expected a whole number, "
+                   f"got {_shape(raw_result)}")
+        return
     terminal_state = terminal_state_for(decoded.get("detonation_result"))
     terminated_at = parse_timestamp(decoded.get("ingest_timestamp")) or now_utc()
-    new_result = int(decoded.get("detonation_result", 0) or 0)
 
     outcome, old_result = await pool.apply_effector_detonation(
         event_urn=event_urn,
@@ -242,6 +290,12 @@ async def _handle_resupply(decoded: dict[str, Any], pool: PostgresPool) -> None:
             refuse_row("effector_resupply", "bad_quantity",
                        f"resupply {event_urn} line quantity={qty!r}")
             continue
+        # Nothing is written until every line is read, so a line whose
+        # munition type cannot be keyed refuses the whole record here.
+        problem = munition_type_problem(line.get("munition_type"))
+        if problem:
+            refuse_row("effector_resupply", "bad_munition_type", problem)
+            return
         mt_key = munition_type_key(line.get("munition_type"))
         totals[mt_key] = totals.get(mt_key, 0) + qty
 
