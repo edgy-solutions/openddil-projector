@@ -408,7 +408,7 @@ def test_a_parts_time_at_the_edge_of_the_range_is_still_written(ns, expected):
 
 # -- not changed here: the fire row's quantity ----------------------------------
 
-@pytest.mark.parametrize("quantity", ["zq-many", "", [1], None, INF, NAN])
+@pytest.mark.parametrize("quantity", ["zq-many", "", [1], {"zq": 1}, None, INF, NAN])
 async def test_a_fire_quantity_that_is_not_a_number_still_raises(quantity):
     """Today's behaviour, pinned and not chosen: the quantity cast is a
     separate line and is left as it was. Nothing is written before it raises."""
