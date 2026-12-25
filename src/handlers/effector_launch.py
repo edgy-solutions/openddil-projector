@@ -149,13 +149,24 @@ async def _handle_fire(decoded: dict[str, Any], pool: PostgresPool) -> None:
         refuse_row("effector_launch", "bad_munition_type", problem)
         return
 
+    # The same for a quantity no whole number can be read from: refused
+    # before anything is written, not raised on. A fire with no quantity
+    # member is still a quantity of zero.
+    raw_quantity = decoded.get("quantity", 0)
+    try:
+        quantity = int(raw_quantity)
+    except (TypeError, ValueError, OverflowError):
+        refuse_row("effector_launch", "bad_quantity",
+                   f"quantity: expected a whole number, got {_shape(raw_quantity)}")
+        return
+
     provenance = decoded.get("provenance") or {}
     row = {
         "event_urn": event_urn,
         "launcher_asset_id": launcher_urn,
         "munition_asset_id": decoded.get("munition_urn"),
         "munition_type": munition_type_key(decoded.get("munition_type")),
-        "quantity": int(decoded.get("quantity", 0)),
+        "quantity": quantity,
         "target_asset_id": decoded.get("target_urn"),
         "launched_at": parse_timestamp(decoded.get("ingest_timestamp")) or now_utc(),
         # Labels from the launcher, as tactical_events does (ADR-0022
