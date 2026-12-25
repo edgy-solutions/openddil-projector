@@ -342,28 +342,38 @@ async def test_resupply_duplicate_type_lines_are_summed():
     assert pool.executed[0].row["quantity"] == 8
 
 
-async def test_resupply_bad_quantity_line_refused_other_written():
+async def test_resupply_bad_quantity_line_refuses_the_whole_record():
+    # A record is written whole or not at all: the good line is not written
+    # without the three bad ones. This test used to pin the good line written.
     pool = _FakePool(admitted=True)
     supplies = [{"munition_type": _MT_A, "quantity": -1},
                 {"munition_type": _MT_B, "quantity": 2},
                 {"munition_type": _MT_A},
                 {"munition_type": _MT_A, "quantity": True}]
     await effector_launch.handle("k", _resupply(supplies=supplies), pool)
-    assert len(pool.executed) == 1
-    assert pool.executed[0].row["munition_type"] == "2.9.225.2.1.2.0"
-    assert pool.executed[0].row["quantity"] == 2
+    assert pool.executed == []
 
 
 async def test_resupply_whole_float_quantity_is_a_count():
-    # The wire carries float32: 1.0 is one round; 1.5 is refused, not rounded.
+    # The wire carries float32: 1.0 is one round.
+    pool = _FakePool(admitted=True)
+    supplies = [{"munition_type": _MT_A, "quantity": 1.0},
+                {"munition_type": _MT_A, "quantity": 2.0}]
+    await effector_launch.handle("k", _resupply(supplies=supplies), pool)
+    assert len(pool.executed) == 1
+    assert pool.executed[0].row["quantity"] == 3
+    assert isinstance(pool.executed[0].row["quantity"], int)
+
+
+async def test_resupply_fractional_quantity_refuses_the_whole_record():
+    # 1.5 is refused, not rounded, and the whole lines are not written
+    # without it.
     pool = _FakePool(admitted=True)
     supplies = [{"munition_type": _MT_A, "quantity": 1.0},
                 {"munition_type": _MT_A, "quantity": 2.0},
                 {"munition_type": _MT_B, "quantity": 1.5}]
     await effector_launch.handle("k", _resupply(supplies=supplies), pool)
-    assert len(pool.executed) == 1
-    assert pool.executed[0].row["quantity"] == 3
-    assert isinstance(pool.executed[0].row["quantity"], int)
+    assert pool.executed == []
 
 
 async def test_resupply_unknown_launcher_refused():

@@ -278,7 +278,14 @@ async def _handle_resupply(decoded: dict[str, Any], pool: PostgresPool) -> None:
     # event_urn + munition_type). Summing then flooring equals fusion's
     # sequential floor in effector_supply.apply_resupply for non-negative
     # quantities, so the stored ledger replays to the same remaining.
+    #
+    # A record is written whole or not at all: nothing is written until
+    # every line is read, and one refused line refuses the record. Every
+    # line is read even after a refused one, so what is counted does not
+    # depend on the order of the lines.
     totals: dict[str, int] = {}
+    lines_read = 0
+    type_problem = None
     for line in supplies:
         qty = line.get("quantity") if isinstance(line, dict) else None
         # The DIS supply quantity is a float32 on the wire, so a whole count
@@ -290,14 +297,21 @@ async def _handle_resupply(decoded: dict[str, Any], pool: PostgresPool) -> None:
             refuse_row("effector_resupply", "bad_quantity",
                        f"resupply {event_urn} line quantity={qty!r}")
             continue
-        # Nothing is written until every line is read, so a line whose
-        # munition type cannot be keyed refuses the whole record here.
+        # A munition type that cannot be keyed is counted once for the
+        # record, after the last line, with the first such line's detail.
         problem = munition_type_problem(line.get("munition_type"))
         if problem:
-            refuse_row("effector_resupply", "bad_munition_type", problem)
-            return
+            type_problem = type_problem or problem
+            continue
         mt_key = munition_type_key(line.get("munition_type"))
         totals[mt_key] = totals.get(mt_key, 0) + qty
+        lines_read += 1
+    if type_problem:
+        refuse_row("effector_resupply", "bad_munition_type", type_problem)
+    if lines_read != len(supplies):
+        # At least one line was refused above, by its quantity or its
+        # munition type: the good lines are not written without it.
+        return
 
     provenance = decoded.get("provenance") or {}
     received_at = parse_timestamp(decoded.get("ingest_timestamp")) or now_utc()
