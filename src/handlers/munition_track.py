@@ -32,6 +32,7 @@ from persistence import PostgresPool
 from .base import (now_utc, parse_timestamp, refuse_row,
                     resolve_provenance_from_dict)
 from .effector_launch import munition_type_key
+from .effector_launch import munition_type_problem
 
 log = logging.getLogger("projector.handlers.munition_track")
 
@@ -68,6 +69,10 @@ async def handle(key: str, decoded: dict[str, Any], pool: PostgresPool) -> None:
     sample_time = parse_timestamp(decoded.get("sample_time"))
     if sample_time is None:
         _refuse("bad_sample_time", f"track {urn} sample_time={decoded.get('sample_time')!r}")
+        return
+    problem = munition_type_problem(decoded.get("munition_type"))
+    if problem:
+        _refuse("bad_munition_type", problem)
         return
 
     labels = resolve_provenance_from_dict(
