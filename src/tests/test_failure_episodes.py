@@ -23,6 +23,7 @@ import pytest
 
 from config import NEVER_PRUNED_TABLES, Mapping, load_config
 from handlers import get_handler
+import handlers.base as base_mod
 from handlers.base import refused_rows
 from handlers.failure_episodes import body_sha256, handle
 from handlers.failure_episodes_withheld import handle as handle_withheld
@@ -34,6 +35,10 @@ GOLDEN = Path(__file__).parent / "golden" / "failure_episode_record.json"
 # CONTRACT COPY of cm-service src/tests/golden/failure_episode_withheld.json.
 GOLDEN_WITHHELD = Path(__file__).parent / "golden" / "failure_episode_withheld.json"
 GOLDEN_WITHHELD_SHA256 = "68bee17ae03e4bdd02a935c1f6d86ca2a2dae91bc1c90f24c63293c309e9f214"
+GOLDEN_CONTEXT = Path(__file__).parent / "golden" / "failure_episode_record_with_context.json"
+GOLDEN_CONTEXT_SHA256 = "46010454f601303fd3b0cc216efa2fb40c9e36925ddb671252c11a81d0d28b3f"
+GOLDEN_CONTEXT_BODY_SHA256 = "a96aae4011fd821731555fbef2d6cf5766d9e615cafdddb489dc4da0736a8f70"
+CONTEXT_COLUMNS = ("condition_ref", "usage_at_open")
 GOLDEN_SHA256 = "cc42f7199b7ca7a4f1f3f2a034075a935ec9e406063afeeedacc6e516a6dbfbb"
 # body_sha256 of the golden record: canonical JSON, sorted keys, no spaces.
 GOLDEN_BODY_SHA256 = "592552ae855a014217e36bd84adfe2f3e5762cbffa51c03dea8661b8f8681f87"
@@ -61,6 +66,8 @@ CREATE TABLE "public"."failure_episodes" (
   "region_id" text NULL,
   "body_sha256" text NOT NULL,
   "updated_at" timestamptz NOT NULL DEFAULT now(),
+  "condition_ref" jsonb NULL,
+  "usage_at_open" jsonb NULL,
   PRIMARY KEY ("episode_id", "detected_at")
 );
 """
@@ -87,6 +94,10 @@ KEY = ("episode_id", "detected_at")
 
 def golden() -> dict:
     return json.loads(GOLDEN.read_bytes())
+
+
+def golden_context() -> dict:
+    return json.loads(GOLDEN_CONTEXT.read_bytes())
 
 
 def rec(n: int) -> dict:
@@ -151,13 +162,19 @@ def test_golden_is_the_contract_copy():
     assert hashlib.sha256(GOLDEN.read_bytes()).hexdigest() == GOLDEN_SHA256
 
 
+def test_context_golden_is_the_contract_copy():
+    assert hashlib.sha256(GOLDEN_CONTEXT.read_bytes()).hexdigest() == GOLDEN_CONTEXT_SHA256
+    assert body_sha256(golden_context()) == GOLDEN_CONTEXT_BODY_SHA256
+
+
 def test_migration_columns_parsed():
-    assert len(MIGRATION_COLUMNS) == 19 and MIGRATION_COLUMNS[0] == "episode_id"
+    assert len(MIGRATION_COLUMNS) == 21 and MIGRATION_COLUMNS[0] == "episode_id"
 
 
 async def test_golden_record_one_write_every_column():
     r = await written(golden())
-    assert sorted(r) == sorted(MIGRATION_COLUMNS)
+    assert sorted(r) == sorted(c for c in MIGRATION_COLUMNS if c not in CONTEXT_COLUMNS)
+    assert (await written(golden_context())).keys() == set(MIGRATION_COLUMNS)
     assert r["episode_id"] == "ep-t-0001"
     assert r["detected_at"] == datetime(2023, 11, 14, 22, 15, 0, tzinfo=timezone.utc)
     assert r["cleared_at"] == datetime(2023, 11, 14, 22, 16, 40, tzinfo=timezone.utc)
@@ -169,6 +186,94 @@ async def test_golden_record_one_write_every_column():
     assert r["baseline_id"] == "BL-T-1"
     assert r["originator_nation"] == "ATL" and r["releasable_to"] == ["BDR"]
     assert (r["edge_id"], r["region_id"]) == ("edge-a", "region-a")
+
+
+async def test_context_record_stores_both_objects_and_the_wire_hash():
+    g = golden_context()
+    r = await written(g)
+    assert r["condition_ref"] == g["condition_ref"]
+    assert r["usage_at_open"] == g["usage_at_open"]
+    assert r["body_sha256"] == GOLDEN_CONTEXT_BODY_SHA256
+    cols = list(r)
+    assert cols[-2:] == ["body_sha256", "updated_at"]
+
+
+async def test_record_without_the_keys_names_neither_column():
+    r = await written(golden())
+    assert "condition_ref" not in r and "usage_at_open" not in r
+    assert r.get("condition_ref") is None and r.get("usage_at_open") is None
+
+
+@pytest.mark.parametrize("keep, drop", [("condition_ref", "usage_at_open"),
+                                        ("usage_at_open", "condition_ref")])
+async def test_one_key_names_only_that_column(keep, drop):
+    g = golden_context()
+    del g[drop]
+    r = await written(g)
+    assert r[keep] == golden_context()[keep]
+    assert drop not in r
+
+
+@pytest.mark.parametrize("field", CONTEXT_COLUMNS)
+@pytest.mark.parametrize("value", [["secret-list"], "secret-string", 12345.678, None])
+async def test_non_object_context_is_refused_and_kept(field, value, caplog):
+    base_mod._refuse_last_warn.clear()  # the refusal log is rate-limited
+    r = golden_context()
+    r[field] = value
+    p = FakePool()
+    with caplog.at_level(logging.WARNING):
+        await handle("k", r, p)
+    assert p.inserts == 0 and not p.rows
+    assert len(p.withheld) == 1
+    w = next(iter(p.withheld.values()))
+    assert (w["stage"], w["reason"]) == ("projector", f"bad_{field}")
+    text = " ".join(rec_.getMessage() for rec_ in caplog.records)
+    assert f"bad_{field}" in text and "ep-t-0001" in text
+    assert type(value).__name__ in text
+    for leak in ("secret-list", "secret-string", "12345.678"):
+        assert leak not in text
+
+
+async def test_episode_first_without_then_with_context_is_a_conflict():
+    p = FakePool()
+    first = rec(9001)  # its own episode id, so the conflict log window is untouched
+    await project(p, first)
+    before = dict(next(iter(p.rows.values())))
+    later = dict(first)
+    later.update({k: golden_context()[k] for k in CONTEXT_COLUMNS})
+    c0 = outcome_count("conflict")
+    await project(p, later)
+    assert outcome_count("conflict") == c0 + 1
+    assert len(p.rows) == 1 and next(iter(p.rows.values())) == before
+
+
+async def test_context_record_replay_is_a_duplicate():
+    p = FakePool()
+    await project(p, golden_context())
+    d0 = outcome_count("duplicate")
+    await project(p, golden_context())
+    assert outcome_count("duplicate") == d0 + 1 and len(p.rows) == 1
+
+
+async def test_statement_for_a_record_without_the_keys_names_neither_column():
+    """The real pool builds its statement from the row's keys, so a record
+    with no context can still be written to a store that has neither column."""
+    sql = PostgresPool.build_failure_episode_insert_sql(list(await written(golden())))
+    assert '"condition_ref"' not in sql and '"usage_at_open"' not in sql
+    assert sql.count("$") == len(MIGRATION_COLUMNS) - len(CONTEXT_COLUMNS)
+    with_context = PostgresPool.build_failure_episode_insert_sql(list(await written(golden_context())))
+    assert '"condition_ref", "usage_at_open", "body_sha256", "updated_at")' in with_context
+    assert with_context.count("$") == len(MIGRATION_COLUMNS)
+
+
+async def test_pool_binds_both_objects_as_json_text():
+    row = await written(golden_context())
+    bound = dict(zip(row, PostgresPool(None)._bind_row(row)))
+    for c in CONTEXT_COLUMNS:
+        assert isinstance(bound[c], str), c
+        assert json.loads(bound[c]) == golden_context()[c], c
+    assert bound["episode_id"] == row["episode_id"]
+    assert bound["releasable_to"] == row["releasable_to"]
 
 
 async def test_ns_to_microseconds_is_deterministic():
@@ -766,6 +871,51 @@ async def test_real_pg_withheld_topic_record(pool):
     async with pool._pool.acquire() as conn:
         row = await conn.fetchrow('SELECT * FROM "failure_episodes_withheld"')
     assert (row["stage"], row["reason"], row["episode_id"]) == ("emit", "unlabelled", "ep-t-0001")
+
+
+async def test_real_pg_context_record_stores_both_objects(pool):
+    g = golden_context()
+    for _ in range(2):
+        await handle("k", g, pool)
+    assert await _count(pool) == 1
+    async with pool._pool.acquire() as conn:
+        row = await conn.fetchrow('SELECT * FROM "failure_episodes"')
+        kinds = await conn.fetchrow(
+            'SELECT jsonb_typeof("condition_ref") AS c, jsonb_typeof("usage_at_open") AS u '
+            'FROM "failure_episodes"')
+    assert json.loads(row["condition_ref"]) == g["condition_ref"]
+    assert json.loads(row["usage_at_open"]) == g["usage_at_open"]
+    assert (kinds["c"], kinds["u"]) == ("object", "object")
+    assert row["body_sha256"] == GOLDEN_CONTEXT_BODY_SHA256
+
+
+async def test_real_pg_record_without_the_keys_reads_sql_null(pool):
+    await handle("k", golden(), pool)
+    async with pool._pool.acquire() as conn:
+        row = await conn.fetchrow(
+            'SELECT "condition_ref" IS NULL AS c, "usage_at_open" IS NULL AS u FROM "failure_episodes"')
+    assert (row["c"], row["u"]) == (True, True)
+
+
+async def test_real_pg_store_without_the_columns(pool):
+    """A store that has not gained the two columns: a record without the keys
+    is written as before; a record with them is not written, and is kept in
+    the withheld table as a write error, never dropped."""
+    async with pool._pool.acquire() as conn:
+        await conn.execute(
+            'ALTER TABLE "failure_episodes" DROP COLUMN "condition_ref", DROP COLUMN "usage_at_open"')
+    await handle("k", rec(1), pool)
+    assert await _count(pool) == 1
+    with_context = golden_context()
+    with_context["episode_id"] = "ep-t-00002"
+    await handle("k", with_context, pool)
+    assert await _count(pool) == 1
+    async with pool._pool.acquire() as conn:
+        rows = await conn.fetch('SELECT * FROM "failure_episodes_withheld"')
+    assert len(rows) == 1
+    assert (rows[0]["stage"], rows[0]["reason"], rows[0]["episode_id"]) == (
+        "projector", "write_error", "ep-t-00002")
+    assert json.loads(rows[0]["body"]) == with_context
 
 
 async def test_real_pg_conflict_keeps_the_first_row(pool):
