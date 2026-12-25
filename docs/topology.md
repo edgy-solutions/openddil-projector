@@ -31,7 +31,7 @@ entry there + a handler in `src/handlers/` + a table in the Atlas schema
 | `asset-cm-state` | `json` | `cm_state` | `asset_cm_state` | upsert | `projector-cm-state` |
 | `asset-logistics-status` | `openddil.logistics.v1.AssetLogisticsStatusUpdate` | `logistics_status` | `asset_logistics_status` | upsert | `projector-logistics-status` |
 | `telemetry-latest-state` | `openddil.telemetry.v1.EntityTelemetryEvent` | `telemetry_latest` | `telemetry_latest_state` | upsert | `projector-telemetry-latest` |
-| `tactical-events` | `cloudevents.json` | `tactical_events` | `tactical_events` | append (24h retention) | `projector-tactical-events` |
+| `tactical-events` | `cloudevents.json` | `tactical_events` | `tactical_events` | append (pruned after `retention_hours`) | `projector-tactical-events` |
 | `asset-telemetry-windows` | `openddil.logistics.v1.WindowedTelemetry` | `telemetry_windows` | `asset_telemetry_windows` | upsert | `projector-telemetry-windows` |
 
 Notes:
@@ -44,7 +44,10 @@ Notes:
 - **`upsert` vs `append`.** Compacted topics (keyed by `asset_id`) map to
   UPSERT-by-PK tables — latest state wins. The `tactical-events` stream
   maps to an append-only log with `ON CONFLICT (id) DO NOTHING` (a
-  replayed CloudEvent is a harmless no-op) and a 24h retention pruner.
+  replayed CloudEvent is a harmless no-op while its first row is still in
+  the table) and a retention pruner (`retention_hours`). A repeat that
+  arrives after its row was pruned is inserted again, and stays until the
+  pruner's next pass.
 - **One consumer group per topic** so consumer-group lag is per-topic and
   diagnosable in isolation.
 - **At-least-once.** A batch is drained, decoded, mapped, and written to
