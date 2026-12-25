@@ -86,6 +86,19 @@ def handle(key: str, decoded: dict[str, Any]) -> Write | None:
                    f"type={decoded.get('type', '?')} id={event_id}")
         return None
     data = decoded.get("data") if isinstance(decoded.get("data"), dict) else {}
+    # A TYPE THAT IS NOT TEXT IS REFUSED, under its own reason. The envelope
+    # check asks only that a type is present. A list or a dict cannot be looked
+    # up among the band words at all (the test below would raise), and nothing
+    # but text belongs in the type column. The detail gives the value's shape,
+    # never the value.
+    event_type = decoded.get("type")
+    if not isinstance(event_type, str):
+        shape = type(event_type).__name__
+        if isinstance(event_type, (bytes, list, tuple, dict)):
+            shape += f" of length {len(event_type)}"
+        refuse_row("tactical_events", "type_not_text",
+                   f"type: expected text, got {shape}")
+        return None
     labelled_at_tier = decoded.get("type") in RECORD_LABELLED_TYPES
     row = {
         "id": event_id,
