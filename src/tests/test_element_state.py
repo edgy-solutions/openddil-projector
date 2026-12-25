@@ -358,14 +358,17 @@ def test_restamp_sql_is_label_only_and_skips_matching_rows():
 async def test_undeclared_layer_skipped_logged_once_counted(caplog):
     pool = FakePool()
     layers = [("X", "CHIP"), ("Y", "MYSTERY")]
-    c = metrics.ELEMENT_UNDECLARED_KIND.labels(layer_name="MYSTERY")
-    before = c._value.get()
+    before = _sample("openddil_element_undeclared_kind_total")
     with caplog.at_level(logging.WARNING, logger="projector.element_state"):
         await run(pool, snapshot(layers=layers))
         await run(pool, snapshot(layers=layers, temp=90.0))
     assert paths(pool.element_rows) == ["X", "X"]
-    assert sum("MYSTERY" in r.getMessage() for r in caplog.records) == 1
-    assert c._value.get() == before + 2
+    # once per cached asset, by the name's shape: the name is record text
+    lines = [r.getMessage() for r in caplog.records if "skipped" in r.getMessage()]
+    assert len(lines) == 1
+    assert "str of length 7" in lines[0]
+    assert not any("MYSTERY" in r.getMessage() for r in caplog.records)
+    assert _sample("openddil_element_undeclared_kind_total") == before + 2
 
 
 # -- config validation -----------------------------------------------------------------
@@ -487,7 +490,11 @@ async def test_metric_names_and_labels_as_exported(monkeypatch):
     assert 'openddil_element_changes_emitted_total{class="value"}' in text
     assert 'openddil_element_changes_emitted_total{class="transition"}' in text
     assert "# TYPE openddil_element_undeclared_kind_total counter" in text
-    assert 'openddil_element_undeclared_kind_total{layer_name="NOPE"}' in text
+    undeclared = [ln for ln in text.splitlines()
+                  if ln.startswith("openddil_element_undeclared_kind_total")]
+    assert len(undeclared) == 1 and undeclared[0].startswith(
+        "openddil_element_undeclared_kind_total ")
+    assert "NOPE" not in text
     assert "# TYPE openddil_element_writes_refused_total counter" in text
     assert 'openddil_element_writes_refused_total{reason="no_label_record"}' in text
     assert 'openddil_element_writes_refused_total{reason="label_record_unlabelled"}' in text

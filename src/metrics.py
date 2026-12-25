@@ -189,8 +189,8 @@ ELEMENT_LABEL_RESTAMPS = Counter(
 )
 ELEMENT_UNDECLARED_KIND = Counter(
     "openddil_element_undeclared_kind_total",
-    "Elements skipped because their layer_name has no declared deadband",
-    ["layer_name"],
+    "Elements skipped because their layer name is absent, is not text, or "
+    "has no declared deadband",
 )
 
 

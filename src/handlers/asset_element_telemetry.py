@@ -196,24 +196,60 @@ def _num_or_none(v: Any) -> float | None:
     return float(v)
 
 
+ASSET_ID_LOG_CHARS = 64
+
+
+def _name_shape(value: Any) -> str:
+    """A layer name's type, and its length where it has one: never the name."""
+    if isinstance(value, (str, bytes, list, tuple, dict)):
+        return f"{type(value).__name__} of length {len(value)}"
+    return type(value).__name__
+
+
+@dataclass
+class Skipped:
+    """Elements of one snapshot skipped because their layer name selects no
+    declared deadband. Three counts and one shape, whatever the record holds:
+    a layer name is record text and is kept nowhere."""
+    no_name: int = 0       # the name is absent or null
+    not_text: int = 0      # the name is present and is not text
+    not_declared: int = 0  # the name is text with no declared deadband
+    first_shape: str = ""  # type and length of the first skipped name
+
+    @property
+    def total(self) -> int:
+        return self.no_name + self.not_text + self.not_declared
+
+    def add(self, layer: Any) -> None:
+        if not self.total:
+            self.first_shape = _name_shape(layer)
+        if layer is None:
+            self.no_name += 1
+        elif not isinstance(layer, str):
+            self.not_text += 1
+        else:
+            self.not_declared += 1
+
+
 def diff_snapshot(
     cfg: ElementStateConfig,
     last: dict[str, dict[str, Any]],
     elements: list[Any],
     observed_at: datetime,
-) -> tuple[dict[str, dict[str, Any]], dict[str, set[str]], dict[str, int]]:
+) -> tuple[dict[str, dict[str, Any]], dict[str, set[str]], Skipped]:
     """Compare a snapshot to the last-written element rows.
 
-    Returns (rows, classes, undeclared):
+    Returns (rows, classes, skipped):
       rows       path -> full row dict to write (no asset/label/provenance keys)
       classes    path -> {"value","transition"} that caused an element write
                  (count-only ancestor rows are absent: no field caused them)
-      undeclared layer_name -> number of elements skipped
+      skipped    how many elements were skipped for want of a declared
+                 deadband, by the shape of their layer name; never a name
     `last` is not modified.
     """
     rows: dict[str, dict[str, Any]] = {}
     classes: dict[str, set[str]] = {}
-    undeclared: dict[str, int] = {}
+    skipped = Skipped()
     window: dict[str, int] = {}
 
     for el in elements:
@@ -225,7 +261,7 @@ def diff_snapshot(
         layer = el.get("layer_name")
         db = cfg.deadbands.get(layer) if isinstance(layer, str) else None
         if db is None:
-            undeclared[str(layer)] = undeclared.get(str(layer), 0) + 1
+            skipped.add(layer)
             continue
         old = last.get(path)
         health = _num_or_none(el.get("health"))
@@ -303,7 +339,7 @@ def diff_snapshot(
                 row["observed_at"] = observed_at
                 rows[path] = row
             row["subtree_changes_window"] = 0
-    return rows, classes, undeclared
+    return rows, classes, skipped
 
 
 # -- handler -----------------------------------------------------------------
@@ -314,10 +350,10 @@ class _AssetState:
     asset_sig: tuple | None = None
     asset_written_at: float = 0.0
     stamped_labels: dict[str, Any] | None = None
+    skip_logged: bool = False
 
 
 _assets: dict[str, _AssetState] = {}
-_logged_undeclared: set[str] = set()
 
 
 def _clock() -> float:
@@ -327,7 +363,6 @@ def _clock() -> float:
 def reset_state() -> None:
     """Forget all in-memory last-written state (tests)."""
     _assets.clear()
-    _logged_undeclared.clear()
 
 
 def evict_assets(asset_ids: Any) -> int:
@@ -376,13 +411,19 @@ async def handle(key: str, decoded: dict[str, Any], pool: Any) -> None:
     if labels and st.stamped_labels is None:
         st.stamped_labels = dict(labels)  # first envelope after start: no restamp
 
-    rows, classes, undeclared = diff_snapshot(cfg, st.elements, elements, observed_at)
-    for layer, n in undeclared.items():
-        ELEMENT_UNDECLARED_KIND.labels(layer_name=layer).inc(n)
-        if layer not in _logged_undeclared:
-            _logged_undeclared.add(layer)
-            log.warning("element layer %r has no declared deadband; its elements "
-                        "are skipped (logged once per layer)", layer)
+    rows, classes, skipped = diff_snapshot(cfg, st.elements, elements, observed_at)
+    if skipped.total:
+        ELEMENT_UNDECLARED_KIND.inc(skipped.total)
+        if not st.skip_logged:
+            st.skip_logged = True
+            log.warning(
+                "asset %r: %d element(s) skipped, no declared deadband for "
+                "their layer name (%d with no name, %d with a name that is not "
+                "text, %d with a text name that is not declared; the first "
+                "skipped name is %s); logged once per cached asset",
+                str(asset_id)[:ASSET_ID_LOG_CHARS], skipped.total,
+                skipped.no_name, skipped.not_text, skipped.not_declared,
+                skipped.first_shape)
 
     operational = decoded.get("operational") or {}
     sig = (str(decoded.get("platform_variant") or ""), str(decoded.get("profile_name") or ""),
