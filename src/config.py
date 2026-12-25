@@ -20,6 +20,8 @@ DEFAULT_CONFIG_PATH = "/app/src/config/projector_config.yaml"
 # never returns it. Why each is here:
 #   failure_episodes          ADR-0051: closed episodes are history, first write wins
 #   failure_episodes_withheld ADR-0051: refused records kept with their reason
+#   indicators                ADR-0053: an indicator's spans are history
+#   indicators_withheld       ADR-0053: refused records kept with their reason
 #   effector_launch           running SUM must never decrease (the launch record)
 #   effector_resupply         running SUM must never decrease (the resupply ledger)
 #   munition_track            ADR-0049: munition track records
@@ -31,6 +33,8 @@ DEFAULT_CONFIG_PATH = "/app/src/config/projector_config.yaml"
 NEVER_PRUNED_TABLES = frozenset({
     "failure_episodes",
     "failure_episodes_withheld",
+    "indicators",
+    "indicators_withheld",
     "effector_launch",
     "effector_resupply",
     "munition_track",

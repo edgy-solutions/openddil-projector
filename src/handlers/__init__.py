@@ -23,6 +23,7 @@ from . import (
     effector_launch,
     failure_episodes,
     failure_episodes_withheld,
+    indicators,
     logistics_status,
     munition_track,
     parts_availability,
@@ -66,6 +67,10 @@ _REGISTRY: dict[str, Handler] = {
     # Refused/withheld failure-episode records kept with their reason; mode
     # "custom", never pruned, operator-only.
     "failure_episodes_withheld": failure_episodes_withheld.handle,
+    # ADR-0053 indicators; mode "custom", one row per open-to-close span, a
+    # span's count may rise and it may close, nothing else changes. No topic
+    # is mapped to it yet.
+    "indicators": indicators.handle,
     "asset_correlation": asset_correlation.handle,
     "asset_fielding": asset_fielding.handle,
 }

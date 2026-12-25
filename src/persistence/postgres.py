@@ -549,6 +549,137 @@ class PostgresPool:
 
         return await self._retrying("insert_failure_episode", op)
 
+    # -- indicators: one open-to-close span per row (ADR-0053 section 1) -----
+
+    _INDICATOR_JSONB = frozenset({"left_side", "right_side", "label"})
+
+    # The identity of a span: what may never change once it is written.
+    # Parameters $1..$10 are shared by the advance and stored statements:
+    # $1 indicator_id, $2 opened_at, $3 detector, $4 asset_id, $5 source,
+    # $6 owning_tier, $7 left_side, $8 right_side, $9 originator_nation,
+    # $10 releasable_to. `releasable_to` is compared without regard to order:
+    # the same members the same number of times, in any order, are one
+    # identity. The stored row keeps the order it was first written with.
+    _INDICATOR_IDENTITY_SQL = (
+        '"detector" = $3::text '
+        'AND "asset_id" IS NOT DISTINCT FROM $4::text '
+        'AND "source" IS NOT DISTINCT FROM $5::text '
+        'AND "owning_tier" = $6::text '
+        'AND "left_side" = $7::jsonb '
+        'AND "right_side" = $8::jsonb '
+        'AND "originator_nation" = $9::text '
+        'AND ARRAY(SELECT m FROM unnest("releasable_to") AS m ORDER BY m) '
+        '= ARRAY(SELECT m FROM unnest($10::text[]) AS m ORDER BY m)')
+
+    @staticmethod
+    def build_indicator_insert_sql(columns: list[str]) -> str:
+        """INSERT .. ON CONFLICT DO NOTHING for indicators. Pure. A span that
+        is already stored is never overwritten by an insert."""
+        col_list = ", ".join(f'"{c}"' for c in columns)
+        val_list = ", ".join(f"${i + 1}" for i in range(len(columns)))
+        return (f'INSERT INTO "indicators" ({col_list}) '
+                f'VALUES ({val_list}) '
+                f'ON CONFLICT ("indicator_id", "opened_at") DO NOTHING')
+
+    @staticmethod
+    def build_indicator_advance_sql() -> str:
+        """UPDATE of an open span: only count, closed_at, body_sha256 and
+        updated_at, and only when the identity is equal, the stored span is
+        open, the record differs, and its count is above the stored one, or
+        it closes the span with a count not below the stored one.
+        Parameters $1..$10 as above, then $11 body_sha256, $12 count,
+        $13 closed_at, $14 updated_at. Pure."""
+        return ('UPDATE "indicators" SET "count" = $12::bigint, '
+                '"closed_at" = $13::timestamptz, "body_sha256" = $11::text, '
+                '"updated_at" = $14::timestamptz '
+                'WHERE "indicator_id" = $1::text '
+                'AND "opened_at" = $2::timestamptz '
+                'AND "closed_at" IS NULL '
+                'AND "body_sha256" <> $11::text '
+                'AND ($12::bigint > "count" OR ($13::timestamptz IS NOT NULL '
+                'AND $12::bigint >= "count")) AND '
+                + PostgresPool._INDICATOR_IDENTITY_SQL)
+
+    @staticmethod
+    def build_indicator_stored_sql() -> str:
+        """The stored span's hash, when it closed (NULL while open), its
+        count, and whether its identity equals the new record's. Parameters
+        $1..$10. Pure."""
+        return ('SELECT "body_sha256", "closed_at", "count", ('
+                + PostgresPool._INDICATOR_IDENTITY_SQL
+                + ') AS "same_identity" FROM "indicators" '
+                'WHERE "indicator_id" = $1::text '
+                'AND "opened_at" = $2::timestamptz')
+
+    @staticmethod
+    def build_indicator_withheld_sql(columns: list[str]) -> str:
+        """INSERT .. ON CONFLICT DO UPDATE times_seen for indicators_withheld."""
+        col_list = ", ".join(f'"{c}"' for c in columns)
+        val_list = ", ".join(f"${i + 1}" for i in range(len(columns)))
+        return (f'INSERT INTO "indicators_withheld" AS t ({col_list}) '
+                f'VALUES ({val_list}) '
+                f'ON CONFLICT ("body_sha256", "stage", "reason") '
+                f'DO UPDATE SET "times_seen" = t."times_seen" + 1, '
+                f'"last_seen_at" = now()')
+
+    def _bind_indicator_row(self, row: dict[str, Any]) -> list[Any]:
+        return [json.dumps(v) if (c in self._INDICATOR_JSONB
+                                  and v is not None) else v
+                for c, v in row.items()]
+
+    async def upsert_indicator_withheld(self, row: dict[str, Any]) -> None:
+        """Keep a refused indicator record with its reason. A repeat of the
+        same (body_sha256, stage, reason) bumps times_seen and last_seen_at."""
+        sql = self.build_indicator_withheld_sql(list(row.keys()))
+        values = [json.dumps(v) if c == "body" else v for c, v in row.items()]
+
+        async def op(conn: Any) -> None:
+            await conn.execute(sql, *values)
+
+        await self._retrying("upsert_indicator_withheld", op)
+
+    async def write_indicator(self, row: dict[str, Any]) -> str:
+        """Write one indicator record. Returns "inserted", "advanced",
+        "closed", "duplicate", "stale" or "conflict" (a StoredHashOutcome
+        carrying the stored hash; the stored row is untouched). See
+        handlers/indicators.py for the rule."""
+        insert_sql = self.build_indicator_insert_sql(list(row.keys()))
+        insert_values = self._bind_indicator_row(row)
+        identity = [
+            row["indicator_id"], row["opened_at"], row["detector"],
+            row["asset_id"], row["source"], row["owning_tier"],
+            json.dumps(row["left_side"]), json.dumps(row["right_side"]),
+            row["originator_nation"], row["releasable_to"]]
+        advance_values = identity + [
+            row["body_sha256"], row["count"], row["closed_at"],
+            row["updated_at"]]
+
+        async def op(conn: Any) -> str:
+            status = await conn.execute(insert_sql, *insert_values)
+            if str(status).split()[-1] != "0":
+                return "inserted"
+            status = await conn.execute(
+                self.build_indicator_advance_sql(), *advance_values)
+            if str(status).split()[-1] != "0":
+                return "closed" if row["closed_at"] is not None else "advanced"
+            stored = await conn.fetchrow(
+                self.build_indicator_stored_sql(), *identity)
+            if stored is None:
+                return StoredHashOutcome("conflict", "")
+            if stored["body_sha256"] == row["body_sha256"]:
+                return "duplicate"
+            if stored["same_identity"]:
+                if row["closed_at"] is None:
+                    if row["count"] <= stored["count"]:
+                        return "stale"
+                elif (stored["closed_at"] == row["closed_at"]
+                        and stored["count"] == row["count"]):
+                    # The stored close again, in another form.
+                    return "stale"
+            return StoredHashOutcome("conflict", stored["body_sha256"] or "")
+
+        return await self._retrying("write_indicator", op)
+
     @staticmethod
     def build_staleness_sweep_sql(
         table: str,
