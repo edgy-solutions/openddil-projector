@@ -54,10 +54,14 @@ def body_sha256(decoded: Any) -> str:
 
 def _ns_to_dt(value: Any) -> datetime | None:
     """Integer ns since the epoch -> UTC datetime, microsecond precision
-    (integer arithmetic, truncating: same record, same key). None if unset."""
+    (integer arithmetic, truncating: same record, same key). None if unset,
+    or if no datetime can hold the value."""
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         return None
-    return _EPOCH + timedelta(microseconds=value // 1000)
+    try:
+        return _EPOCH + timedelta(microseconds=value // 1000)
+    except OverflowError:
+        return None
 
 
 def _nonempty_str(value: Any) -> bool:
@@ -72,6 +76,13 @@ def _note_conflict(episode_id: str, stored: str, new: str) -> None:
                     "different body (stored %.12s.. new %.12s..); stored row "
                     "untouched", episode_id, stored, new)
         _conflict_last_warn[episode_id] = now
+
+
+def _shape(value: Any) -> str:
+    """A value's shape, for a log line or a refusal detail: never the value."""
+    if isinstance(value, str):
+        return f"str of length {len(value)}"
+    return type(value).__name__
 
 
 async def _label_policy_id(pool: PostgresPool) -> str | None:
@@ -115,10 +126,11 @@ async def _refuse(pool: PostgresPool, decoded: dict[str, Any], reason: str,
 
 async def handle(key: str, decoded: dict[str, Any], pool: PostgresPool) -> None:
     episode_id = decoded.get("episode_id")
-    ep = f"episode_id={episode_id!r}"
     if not _nonempty_str(episode_id):
-        await _refuse(pool, decoded, "missing_episode_id", ep)
+        await _refuse(pool, decoded, "missing_episode_id",
+                      f"episode_id is {type(episode_id).__name__}")
         return
+    ep = f"episode_id={episode_id!r}"
     detected_at = _ns_to_dt(decoded.get("detected_at_ns"))
     if detected_at is None:
         await _refuse(pool, decoded, "missing_detected_at", ep)
@@ -139,8 +151,14 @@ async def handle(key: str, decoded: dict[str, Any], pool: PostgresPool) -> None:
         return
     if not isinstance(releasable, list):
         await _refuse(pool, decoded, "bad_releasable_to",
-                      f"releasable_to={releasable!r}")
+                      f"{ep} releasable_to is {type(releasable).__name__}")
         return
+    for member in releasable:
+        if not _nonempty_str(member):
+            await _refuse(pool, decoded, "bad_releasable_to",
+                          f"{ep} a releasable_to member is "
+                          f"{type(member).__name__}")
+            return
     extra: dict[str, Any] = {}
     for field in ("condition_ref", "usage_at_open", "usage_at_close"):
         if field in decoded:
@@ -162,11 +180,11 @@ async def handle(key: str, decoded: dict[str, Any], pool: PostgresPool) -> None:
                                releasable)
     except ValueError:
         await _refuse(pool, decoded, "label_policy_invalid",
-                      f"{ep} policy_id={str(policy_id)[:64]!r}")
+                      f"{ep} policy_id is {_shape(policy_id)}")
         return
     if compiled is None and isinstance(policy_id, str) and policy_id:
         await _refuse(pool, decoded, "label_invalid",
-                      f"{ep} policy_id={policy_id[:64]!r}")
+                      f"{ep} policy_id is {_shape(policy_id)}")
         return
     label_key, label = compiled if compiled is not None else (None, None)
     row: dict[str, Any] = {
@@ -182,7 +200,7 @@ async def handle(key: str, decoded: dict[str, Any], pool: PostgresPool) -> None:
         "baseline_id": decoded.get("baseline_id") or "",
         "mod_compliance": decoded.get("mod_compliance") or [],
         "originator_nation": decoded["originator_nation"],
-        "releasable_to": [str(r) for r in releasable],
+        "releasable_to": list(releasable),
         "label_key": label_key,
         "label": label,
         "edge_id": decoded.get("edge_id") or "",
@@ -194,7 +212,10 @@ async def handle(key: str, decoded: dict[str, Any], pool: PostgresPool) -> None:
     try:
         outcome = await pool.insert_failure_episode(row)
     except PostgresWriteError as exc:
-        log.error("failure episode %s not written: %s", episode_id, exc)
+        # The type only: the driver's text can quote row values.
+        cause = type(exc.__cause__).__name__ if exc.__cause__ is not None else None
+        log.error("failure episode %s not written: %s%s", episode_id,
+                  type(exc).__name__, f" from {cause}" if cause else "")
         await withhold(pool, decoded, "projector", "write_error",
                        asset_id=decoded["asset_id"], episode_id=episode_id,
                        detected_at=detected_at, edge_id=row["edge_id"],
