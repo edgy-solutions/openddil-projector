@@ -101,17 +101,121 @@ async def _rows(pool):
             'label_key, label, updated_at FROM "inventory_items"')]
 
 
-async def test_no_record_is_held_and_writes_nothing(pool):
-    assert await pool.execute(_write()) == "no_label_record"
-    assert await _rows(pool) == []
+def _append(monkeypatch, on):
+    monkeypatch.setattr("persistence.postgres.PROJECTOR_LABEL_APPEND", on)
 
 
-async def test_unlabelled_record_is_held_and_writes_nothing(pool):
+@pytest.mark.parametrize("append", [False, True])
+async def test_no_record_stores_a_hidden_row(pool, monkeypatch, append):
+    _append(monkeypatch, append)
+    assert await pool.execute(_write(5)) == "no_label_record"
+    rows = await _rows(pool)
+    assert len(rows) == 1
+    assert rows[0]["available_count"] == 5
+    assert rows[0]["originator_nation"] is None
+    assert rows[0]["releasable_to"] == []
+    assert rows[0]["label"] is None
+    assert rows[0]["label_key"] == (
+        "refused:no_label_record" if append else None)
+
+
+@pytest.mark.parametrize("append", [False, True])
+async def test_unlabelled_record_stores_a_hidden_row(pool, monkeypatch, append):
+    _append(monkeypatch, append)
     await _record(pool, "asset-a", None, None)
     assert await pool.execute(_write()) == "label_record_unlabelled"
     await _record(pool, "asset-b", "", ["BDR"])
     assert await pool.execute(_write(asset="asset-b")) == "label_record_unlabelled"
-    assert await _rows(pool) == []
+    rows = await _rows(pool)
+    assert len(rows) == 2
+    for r in rows:
+        assert r["originator_nation"] is None
+        assert r["releasable_to"] == []
+        assert r["label"] is None
+        assert r["label_key"] == (
+            "refused:label_record_unlabelled" if append else None)
+
+
+async def test_two_held_envelopes_keep_the_second_ones_counts(pool):
+    assert await pool.execute(_write(5)) == "no_label_record"
+    assert await pool.execute(_write(8)) == "no_label_record"
+    rows = await _rows(pool)
+    assert len(rows) == 1
+    assert rows[0]["available_count"] == 8
+    assert rows[0]["originator_nation"] is None
+
+
+@pytest.mark.parametrize("append", [False, True])
+async def test_sweep_releases_a_held_row_without_a_new_envelope(
+        pool, monkeypatch, append):
+    _append(monkeypatch, append)
+    await pool.execute(_write(5))
+    held = (await _rows(pool))[0]
+    body = {"originator_nation": "ATL", "marking": "x"}
+    await _record(pool, "asset-a", "ATL", ["BDR"], "k-1", body)
+    assert await pool.release_held_inventory() == 1
+    rows = await _rows(pool)
+    assert len(rows) == 1
+    assert rows[0]["available_count"] == 5
+    assert rows[0]["updated_at"] == held["updated_at"]
+    assert rows[0]["originator_nation"] == "ATL"
+    assert rows[0]["releasable_to"] == ["BDR"]
+    if append:
+        assert rows[0]["label_key"] == "k-1"
+        assert json.loads(rows[0]["label"]) == body
+    assert await pool.release_held_inventory() == 0
+
+
+async def test_sweep_leaves_a_held_row_whose_record_still_has_no_nation(pool):
+    await pool.execute(_write(5))
+    await _record(pool, "asset-a", None, None)
+    assert await pool.release_held_inventory() == 0
+    assert (await _rows(pool))[0]["originator_nation"] is None
+
+
+@pytest.mark.parametrize("append", [False, True])
+async def test_a_new_envelope_releases_a_held_row(pool, monkeypatch, append):
+    _append(monkeypatch, append)
+    await pool.execute(_write(5))
+    await _record(pool, "asset-a", "ATL", ["BDR"], "k-1", {"m": 1})
+    assert await pool.execute(_write(9)) == "inserted"
+    rows = await _rows(pool)
+    assert len(rows) == 1
+    assert rows[0]["available_count"] == 9
+    assert rows[0]["originator_nation"] == "ATL"
+    if append:
+        assert rows[0]["label_key"] == "k-1"
+
+
+@pytest.mark.parametrize("append", [False, True])
+async def test_a_labelled_row_survives_a_record_that_loses_its_nation(
+        pool, monkeypatch, append):
+    _append(monkeypatch, append)
+    await _record(pool, "asset-a", "ATL", ["BDR"], "k-1", {"m": 1})
+    await pool.execute(_write(5))
+    before = await _rows(pool)
+    await _set_record(pool, "asset-a", None, None)
+    assert await pool.execute(_write(9)) == "label_record_unlabelled"
+    assert await _rows(pool) == before
+    assert before[0]["available_count"] == 5
+    assert before[0]["originator_nation"] == "ATL"
+
+
+async def test_sweep_leaves_labelled_rows_and_other_refused_keys(
+        pool, monkeypatch):
+    _append(monkeypatch, True)
+    await _record(pool, "asset-a", "ATL", ["BDR"], "k-1", {"m": 1})
+    await pool.execute(_write(5))
+    await _record(pool, "asset-b", "ATL", ["BDR"], "k-2", {"m": 2})
+    async with pool._pool.acquire() as conn:
+        await conn.execute(
+            'INSERT INTO "inventory_items" (id, name, asset_id, layer_name, '
+            "available_count, allocated_count, updated_at, label_key) "
+            "VALUES ('asset-b:L1', 'L1', 'asset-b', 'L1', 3, 1, now(), "
+            "'refused:other')")
+    before = await _rows(pool)
+    assert await pool.release_held_inventory() == 0
+    assert await _rows(pool) == before
 
 
 async def test_labelled_record_labels_the_row_and_a_second_envelope_updates_it(pool):
