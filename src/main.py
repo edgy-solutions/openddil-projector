@@ -39,6 +39,7 @@ from decoders import (
 from edge_buffer_monitor import edge_buffer_loop
 from effector_declared_load import DeclaredLoadConfigError, load_declared_load
 from effector_sweep import effector_sweep_loop
+from inventory_release_sweep import inventory_release_loop
 from munition_track_sweep import munition_track_sweep_loop
 from handlers import asset_declaration, get_handler
 from handlers.asset_element_telemetry import (
@@ -230,8 +231,10 @@ class ConsumerWorker:
             REMOVAL_UNKNOWN_ASSET_DROPPED.labels(table=write.table).inc()
             return
         if rows_affected in ("no_label_record", "label_record_unlabelled"):
-            # A record-labelled row this tier cannot label: refused, counted,
-            # not a UPSERT. refuse_row rate-limits its own WARN.
+            # A record-labelled row this tier cannot label: the pool stored
+            # it hidden (or left a stored labelled row as it was), so it is
+            # counted as held, not as a UPSERT. refuse_row rate-limits its
+            # own WARN.
             if write.table == "inventory_items":
                 INVENTORY_ROWS_HELD.labels(reason=rows_affected).inc()
                 refuse_row(write.table, rows_affected,
@@ -567,6 +570,11 @@ async def main() -> None:
     # munition_track silence sweep (ADR-0049). Unconditional, like the sweeps
     # above: it reads only this instance's own arrival clock.
     tasks.append(asyncio.create_task(munition_track_sweep_loop(pool)))
+    # Held inventory rows are released once the record can label them; only
+    # needed when inventory rows are labelled from the record.
+    from handlers import asset_element_inventory as _inventory
+    if _inventory.PROJECTOR_INVENTORY_LABEL_FROM_RECORD:
+        tasks.append(asyncio.create_task(inventory_release_loop(pool)))
     # Phase 4c.5: edge->HQ DDIL link/buffer monitor.
     # ADR-0023 Phase 6a: with 3 projector instances (one per edge cluster),
     # only one should run the buffer monitor — they all write to the same

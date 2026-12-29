@@ -439,7 +439,15 @@ def test_labelled_upsert_sql_switch_off(monkeypatch):
         'ON CONFLICT ("id") DO UPDATE SET "asset_id" = EXCLUDED."asset_id", '
         '"available_count" = EXCLUDED."available_count", '
         '"originator_nation" = EXCLUDED."originator_nation", '
-        '"releasable_to" = EXCLUDED."releasable_to" RETURNING 1) '
+        '"releasable_to" = EXCLUDED."releasable_to" RETURNING 1), '
+        'held AS (INSERT INTO "inventory_items" ("id", "asset_id", '
+        '"available_count", "originator_nation", "releasable_to") '
+        "SELECT $1, $2, $3, NULL::text, '{}'::text[] "
+        "WHERE NOT EXISTS (SELECT 1 FROM lab "
+        "WHERE COALESCE(lab.originator_nation, '') <> '') "
+        'ON CONFLICT ("id") DO UPDATE SET "asset_id" = EXCLUDED."asset_id", '
+        '"available_count" = EXCLUDED."available_count" '
+        'WHERE "inventory_items"."originator_nation" IS NULL RETURNING 1) '
         "SELECT (SELECT count(*) FROM lab) AS lab_rows, "
         "(SELECT count(*) FROM lab "
         "WHERE COALESCE(originator_nation, '') <> '') AS labelled_rows, "
@@ -462,7 +470,52 @@ def test_labelled_upsert_sql_switch_on(monkeypatch):
     assert 'ON CONFLICT ("id") DO UPDATE SET' in sql
     assert ('"releasable_to" = EXCLUDED."releasable_to", '
             '"label_key" = EXCLUDED."label_key", '
-            '"label" = EXCLUDED."label" RETURNING 1)') in sql
+            '"label" = EXCLUDED."label" RETURNING 1), '
+            'held AS (INSERT INTO "inventory_items"') in sql
+    assert ("SELECT $1, $2, $3, NULL::text, '{}'::text[], "
+            "CASE WHEN EXISTS (SELECT 1 FROM lab) THEN "
+            "'refused:label_record_unlabelled' "
+            "ELSE 'refused:no_label_record' END, NULL::jsonb "
+            "WHERE NOT EXISTS") in sql
+    assert ('"available_count" = EXCLUDED."available_count" '
+            'WHERE "inventory_items"."originator_nation" IS NULL '
+            "RETURNING 1)") in sql
+
+
+def test_held_cte_leaves_the_three_counts_alone(monkeypatch):
+    monkeypatch.setattr("persistence.postgres.PROJECTOR_LABEL_APPEND", False)
+    sql = PostgresPool.build_sql(_inv_write())
+    assert sql.endswith(
+        "SELECT (SELECT count(*) FROM lab) AS lab_rows, "
+        "(SELECT count(*) FROM lab "
+        "WHERE COALESCE(originator_nation, '') <> '') AS labelled_rows, "
+        "(SELECT count(*) FROM ins) AS inserted_rows")
+
+
+def test_inventory_release_sql_switch_off(monkeypatch):
+    monkeypatch.setattr("persistence.postgres.PROJECTOR_LABEL_APPEND", False)
+    assert PostgresPool.build_inventory_release_sql() == (
+        'UPDATE "inventory_items" i SET '
+        '"originator_nation" = l."originator_nation", '
+        "\"releasable_to\" = COALESCE(l.\"releasable_to\", '{}'::text[]) "
+        'FROM "telemetry_latest_state" l '
+        'WHERE i."asset_id" = l."asset_id" '
+        'AND i."originator_nation" IS NULL '
+        "AND COALESCE(l.\"originator_nation\", '') <> ''"
+    )
+
+
+def test_inventory_release_sql_switch_on(monkeypatch):
+    from persistence.postgres import label_copy_key_sql
+    monkeypatch.setattr("persistence.postgres.PROJECTOR_LABEL_APPEND", True)
+    sql = PostgresPool.build_inventory_release_sql()
+    key = label_copy_key_sql('l."label"', 'l."label_key"')
+    assert f'"label" = l."label", "label_key" = {key} FROM' in sql
+    assert ("AND (i.\"label_key\" IS NULL OR i.\"label_key\" IN "
+            "('refused:no_label_record', "
+            "'refused:label_record_unlabelled'))") in sql
+    assert "updated_at" not in sql
+    assert "DELETE" not in sql
 
 
 def test_labelled_upsert_binds_the_row_then_the_asset_id():
