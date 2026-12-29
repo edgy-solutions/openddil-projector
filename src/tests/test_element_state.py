@@ -515,6 +515,9 @@ async def test_metric_names_and_labels_as_exported(monkeypatch):
     assert 'openddil_element_writes_refused_total{reason="no_label_record"}' in text
     assert 'openddil_element_writes_refused_total{reason="label_record_unlabelled"}' in text
     assert "# TYPE openddil_element_label_restamps_total counter" in text
+    assert "# TYPE openddil_inventory_rows_held_total counter" in text
+    assert 'openddil_inventory_rows_held_total{reason="no_label_record"}' in text
+    assert 'openddil_inventory_rows_held_total{reason="label_record_unlabelled"}' in text
     line = next(ln for ln in text.splitlines()
                 if ln.startswith("openddil_element_changes_emitted_total{"))
     assert "tier" not in line

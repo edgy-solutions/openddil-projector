@@ -109,10 +109,15 @@ class Write:
                 label unless originator_nation changes (a nation change
                 clears both; a row that carries a body or no nation is
                 unaffected). Only built when PROJECTOR_LABEL_STICKY is on.
-    labels_from_record — append only: the asset_id whose label record
+    labels_from_record — append or upsert: the asset_id whose label record
                 (telemetry_latest_state at this tier) labels the row. The
-                row is inserted only when that record carries a nation;
-                `row` must not hold the label columns itself.
+                row is written only when that record carries a nation (an
+                upsert then also refreshes the stored label from the
+                record); `row` must not hold the label columns itself. Not
+                combined with `revive`, `sticky_label` or `archive_to`.
+    archive_to — upsert only: a history table. The statement first copies the
+                stored row for the key into it when the incoming row's
+                declared_at is newer than the stored one (see build_sql).
     """
 
     table: str
@@ -123,10 +128,13 @@ class Write:
     revive: Revive | None = None
     sticky_label: bool = False
     labels_from_record: str | None = None
+    archive_to: str | None = None
 
 
 # What `execute` returns for a labelled append. The two refusals are the
-# element path's reasons (handlers/asset_element_telemetry.py).
+# element path's reasons (handlers/asset_element_telemetry.py). For a labelled
+# upsert "inserted" means the row was written (inserted or updated); it never
+# returns "duplicate".
 LABELLED_APPEND_OUTCOMES = (
     "inserted", "duplicate", "no_label_record", "label_record_unlabelled")
 LABEL_COLUMNS = ("originator_nation", "releasable_to")
@@ -149,6 +157,9 @@ PROJECTOR_LABEL_STICKY = os.getenv("PROJECTOR_LABEL_STICKY", "") == "1"
 # ('refused:...'); otherwise NULL, so the store keys the target from the
 # nation columns copied beside it, as it keyed S.
 LAUNCH_ABSENT_KEY = "refused:launch_absent"
+# The keys of an inventory row held because the tier record cannot label it.
+NO_LABEL_RECORD_KEY = "refused:no_label_record"
+LABEL_RECORD_UNLABELLED_KEY = "refused:label_record_unlabelled"
 
 
 def label_copy_key_sql(src_label: str, src_key: str) -> str:
@@ -310,9 +321,20 @@ class PostgresPool:
                     f"Write.revive.at_from {revive.at_from!r} is not a key in row"
                 )
         if write.labels_from_record is not None:
-            if write.mode != "append":
+            if write.mode not in ("append", "upsert"):
                 raise ValueError(
-                    "Write.labels_from_record is only valid for mode 'append'")
+                    "Write.labels_from_record is only valid for mode "
+                    "'append' or 'upsert'")
+            if write.mode == "upsert" and (
+                    revive is not None or write.sticky_label):
+                raise ValueError(
+                    "Write.labels_from_record upserts must not use "
+                    "revive or sticky_label")
+            if write.archive_to is not None:
+                # The labelled statements return before the archive step, so
+                # the stored row would be replaced without being archived.
+                raise ValueError(
+                    "Write.labels_from_record must not use archive_to")
             if any(c in write.row for c in LABEL_COLUMNS):
                 raise ValueError(
                     "Write.labels_from_record rows must not carry "
@@ -322,6 +344,13 @@ class PostgresPool:
                 raise ValueError(
                     "Write.labels_from_record rows must not carry "
                     "label_key / label: the record labels them")
+        if write.archive_to is not None:
+            if write.mode != "upsert":
+                raise ValueError("Write.archive_to is only valid for mode 'upsert'")
+            if "declared_at" not in write.row or any(
+                    k not in write.row for k in write.key_columns):
+                raise ValueError(
+                    "Write.archive_to needs declared_at and the key columns in row")
         placeholders = [f"${i + 1}" for i in range(len(cols))]
         col_list = ", ".join(f'"{c}"' for c in cols)
         val_list = ", ".join(placeholders)
@@ -354,6 +383,61 @@ class PostgresPool:
                 f"SELECT {val_list}, {sel_cols} FROM lab "
                 "WHERE COALESCE(lab.originator_nation, '') <> '' "
                 f"ON CONFLICT ({conflict}) DO NOTHING RETURNING 1) "
+                "SELECT (SELECT count(*) FROM lab) AS lab_rows, "
+                "(SELECT count(*) FROM lab "
+                "WHERE COALESCE(originator_nation, '') <> '') AS labelled_rows, "
+                "(SELECT count(*) FROM ins) AS inserted_rows"
+            )
+
+        if write.mode == "upsert" and write.labels_from_record is not None:
+            # Same shape as the labelled append, but a conflict updates the
+            # row, label columns included, from the record. A row the record
+            # cannot label is stored hidden (no nation, empty releasable_to,
+            # and with label append a refused key and no label) by a second
+            # CTE that runs only then. It replaces a stored row only when
+            # that row is itself hidden, so a stored labelled row stays as it
+            # was. The three result counts are the labelled path's alone.
+            asset_param = f"${len(cols) + 1}"
+            lab_cols = "originator_nation, releasable_to"
+            ins_cols = '"originator_nation", "releasable_to"'
+            sel_cols = ("lab.originator_nation, "
+                        "COALESCE(lab.releasable_to, '{}'::text[])")
+            label_sets = ('"originator_nation" = EXCLUDED."originator_nation", '
+                          '"releasable_to" = EXCLUDED."releasable_to"')
+            if PROJECTOR_LABEL_APPEND:
+                lab_cols += ", label_key, label"
+                ins_cols += ', "label_key", "label"'
+                sel_cols += (", " + label_copy_key_sql('lab.label', 'lab.label_key')
+                             + ", lab.label")
+                label_sets += (', "label_key" = EXCLUDED."label_key", '
+                               '"label" = EXCLUDED."label"')
+            row_sets = ", ".join(
+                f'"{c}" = EXCLUDED."{c}"'
+                for c in cols if c not in write.key_columns)
+            sets = f"{row_sets}, {label_sets}" if row_sets else label_sets
+            held_sel = "NULL::text, '{}'::text[]"
+            if PROJECTOR_LABEL_APPEND:
+                held_sel += (
+                    ", CASE WHEN EXISTS (SELECT 1 FROM lab) THEN "
+                    f"'{LABEL_RECORD_UNLABELLED_KEY}' "
+                    f"ELSE '{NO_LABEL_RECORD_KEY}' END, NULL::jsonb")
+            held_conflict = (
+                f'DO UPDATE SET {row_sets} WHERE "{write.table}".'
+                '"originator_nation" IS NULL' if row_sets else "DO NOTHING")
+            return (
+                f"WITH lab AS (SELECT {lab_cols} "
+                f'FROM "telemetry_latest_state" WHERE "asset_id" = {asset_param}), '
+                f'ins AS (INSERT INTO "{write.table}" ({col_list}, '
+                f"{ins_cols}) "
+                f"SELECT {val_list}, {sel_cols} FROM lab "
+                "WHERE COALESCE(lab.originator_nation, '') <> '' "
+                f"ON CONFLICT ({conflict}) DO UPDATE SET {sets} RETURNING 1), "
+                f'held AS (INSERT INTO "{write.table}" ({col_list}, '
+                f"{ins_cols}) "
+                f"SELECT {val_list}, {held_sel} "
+                "WHERE NOT EXISTS (SELECT 1 FROM lab "
+                "WHERE COALESCE(lab.originator_nation, '') <> '') "
+                f"ON CONFLICT ({conflict}) {held_conflict} RETURNING 1) "
                 "SELECT (SELECT count(*) FROM lab) AS lab_rows, "
                 "(SELECT count(*) FROM lab "
                 "WHERE COALESCE(originator_nation, '') <> '') AS labelled_rows, "
@@ -434,11 +518,33 @@ class PostgresPool:
                 f'ELSE "{t}"."label" END'
             )
             updates = f"{updates}, {sticky_sql}" if updates else sticky_sql
-        return (
+        upsert_sql = (
             f'INSERT INTO "{write.table}" ({col_list}) '
             f"VALUES ({val_list}) "
             f"ON CONFLICT ({conflict}) DO UPDATE SET {updates}"
         )
+        if write.archive_to is not None:
+            # One statement, so an outage is retried like any write. Both
+            # parts see one snapshot, so the CTE copies the OLD row. The
+            # copy is by column name: every column of `row` except
+            # updated_at, plus replaced_at. Same or older declared_at
+            # archives nothing. The history's PK (asset_id, declared_at)
+            # makes a replay a no-op (bare ON CONFLICT DO NOTHING).
+            t = write.table
+            copied = ", ".join(f'"{c}"' for c in cols if c != "updated_at")
+            src = ", ".join(f'"{t}"."{c}"' for c in cols if c != "updated_at")
+            where = " AND ".join(
+                f'"{t}"."{c}" = {placeholders[cols.index(c)]}'
+                for c in write.key_columns
+            )
+            at = placeholders[cols.index("declared_at")]
+            return (
+                f'WITH arch AS (INSERT INTO "{write.archive_to}" '
+                f'({copied}, "replaced_at") SELECT {src}, now() '
+                f'FROM "{t}" WHERE {where} AND "{t}"."declared_at" < {at} '
+                f"ON CONFLICT DO NOTHING) {upsert_sql}"
+            )
+        return upsert_sql
 
     @staticmethod
     def _bind_values(write: Write) -> list[Any]:
@@ -1111,6 +1217,42 @@ class PostgresPool:
             'WHERE t."munition_asset_id" = l."munition_asset_id" '
             f'AND t."launcher_asset_id" IS NULL{only_t}'
         )
+
+    @staticmethod
+    def build_inventory_release_sql() -> str:
+        """UPDATE, never DELETE: give a held inventory row (no nation) the
+        labels of the tier record once the record carries a nation. With label
+        append on, only a row whose key is unset or one of the two held keys
+        is released; a row refused for any other reason never is. updated_at
+        is the envelope's time and is left alone. No parameters."""
+        sets = ('"originator_nation" = l."originator_nation", '
+                '"releasable_to" = COALESCE(l."releasable_to", \'{}\'::text[])')
+        gate = ""
+        if PROJECTOR_LABEL_APPEND:
+            sets += (', "label" = l."label", "label_key" = '
+                     + label_copy_key_sql('l."label"', 'l."label_key"'))
+            gate = (' AND (i."label_key" IS NULL OR i."label_key" IN '
+                    f"('{NO_LABEL_RECORD_KEY}', '{LABEL_RECORD_UNLABELLED_KEY}'))")
+        return (
+            f'UPDATE "inventory_items" i SET {sets} '
+            'FROM "telemetry_latest_state" l '
+            'WHERE i."asset_id" = l."asset_id" '
+            'AND i."originator_nation" IS NULL '
+            f"AND COALESCE(l.\"originator_nation\", '') <> ''{gate}"
+        )
+
+    async def release_held_inventory(self) -> int:
+        """Release every held inventory row whose record can now label it
+        (sweep pass). Returns rows touched."""
+        if self._pool is None:
+            raise RuntimeError(
+                "PostgresPool.release_held_inventory before connect()")
+        async with self._pool.acquire() as conn:
+            result = await conn.execute(self.build_inventory_release_sql())
+        try:
+            return int(result.split()[-1])
+        except (ValueError, IndexError):  # pragma: no cover
+            return 0
 
     async def _heal_one(self, conn: Any, munition_asset_id: str, now: Any) -> bool:
         """Scoped heal inside the caller's transaction. True if a row changed."""

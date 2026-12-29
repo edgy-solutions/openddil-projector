@@ -401,10 +401,9 @@ def test_plain_append_is_unchanged_without_labels_from_record():
     assert len(PostgresPool._bind_values(write)) == 4
 
 
-def test_labels_from_record_outside_append_is_refused():
-    for mode in ("upsert", "update"):
-        with pytest.raises(ValueError):
-            PostgresPool.build_sql(_band_write(mode=mode))
+def test_labels_from_record_outside_append_and_upsert_is_refused():
+    with pytest.raises(ValueError):
+        PostgresPool.build_sql(_band_write(mode="update"))
 
 
 def test_labels_from_record_row_carrying_labels_is_refused():
@@ -412,6 +411,135 @@ def test_labels_from_record_row_carrying_labels_is_refused():
         row = {"id": "ce-b1", "subject": "asset-a", **extra}
         with pytest.raises(ValueError):
             PostgresPool.build_sql(_band_write(row=row))
+
+
+# --- labelled upsert (inventory rows take the tier record's labels) --------
+
+def _inv_write(**over):
+    kw = dict(
+        table="inventory_items", mode="upsert", key_columns=["id"],
+        row={"id": "a1:L1", "asset_id": "a1", "available_count": 3},
+        labels_from_record="a1",
+    )
+    kw.update(over)
+    return Write(**kw)
+
+
+def test_labelled_upsert_sql_switch_off(monkeypatch):
+    monkeypatch.setattr("persistence.postgres.PROJECTOR_LABEL_APPEND", False)
+    sql = PostgresPool.build_sql(_inv_write())
+    assert sql == (
+        "WITH lab AS (SELECT originator_nation, releasable_to "
+        'FROM "telemetry_latest_state" WHERE "asset_id" = $4), '
+        'ins AS (INSERT INTO "inventory_items" ("id", "asset_id", '
+        '"available_count", "originator_nation", "releasable_to") '
+        "SELECT $1, $2, $3, lab.originator_nation, "
+        "COALESCE(lab.releasable_to, '{}'::text[]) FROM lab "
+        "WHERE COALESCE(lab.originator_nation, '') <> '' "
+        'ON CONFLICT ("id") DO UPDATE SET "asset_id" = EXCLUDED."asset_id", '
+        '"available_count" = EXCLUDED."available_count", '
+        '"originator_nation" = EXCLUDED."originator_nation", '
+        '"releasable_to" = EXCLUDED."releasable_to" RETURNING 1), '
+        'held AS (INSERT INTO "inventory_items" ("id", "asset_id", '
+        '"available_count", "originator_nation", "releasable_to") '
+        "SELECT $1, $2, $3, NULL::text, '{}'::text[] "
+        "WHERE NOT EXISTS (SELECT 1 FROM lab "
+        "WHERE COALESCE(lab.originator_nation, '') <> '') "
+        'ON CONFLICT ("id") DO UPDATE SET "asset_id" = EXCLUDED."asset_id", '
+        '"available_count" = EXCLUDED."available_count" '
+        'WHERE "inventory_items"."originator_nation" IS NULL RETURNING 1) '
+        "SELECT (SELECT count(*) FROM lab) AS lab_rows, "
+        "(SELECT count(*) FROM lab "
+        "WHERE COALESCE(originator_nation, '') <> '') AS labelled_rows, "
+        "(SELECT count(*) FROM ins) AS inserted_rows"
+    )
+    assert "label_key" not in sql
+
+
+def test_labelled_upsert_sql_switch_on(monkeypatch):
+    from persistence.postgres import label_copy_key_sql
+    monkeypatch.setattr("persistence.postgres.PROJECTOR_LABEL_APPEND", True)
+    sql = PostgresPool.build_sql(_inv_write())
+    key = label_copy_key_sql("lab.label", "lab.label_key")
+    assert ("WITH lab AS (SELECT originator_nation, releasable_to, label_key, "
+            'label FROM "telemetry_latest_state" WHERE "asset_id" = $4)') in sql
+    assert ('"originator_nation", "releasable_to", "label_key", "label") '
+            f"SELECT $1, $2, $3, lab.originator_nation, "
+            f"COALESCE(lab.releasable_to, '{{}}'::text[]), {key}, lab.label "
+            "FROM lab WHERE COALESCE(lab.originator_nation, '') <> '' ") in sql
+    assert 'ON CONFLICT ("id") DO UPDATE SET' in sql
+    assert ('"releasable_to" = EXCLUDED."releasable_to", '
+            '"label_key" = EXCLUDED."label_key", '
+            '"label" = EXCLUDED."label" RETURNING 1), '
+            'held AS (INSERT INTO "inventory_items"') in sql
+    assert ("SELECT $1, $2, $3, NULL::text, '{}'::text[], "
+            "CASE WHEN EXISTS (SELECT 1 FROM lab) THEN "
+            "'refused:label_record_unlabelled' "
+            "ELSE 'refused:no_label_record' END, NULL::jsonb "
+            "WHERE NOT EXISTS") in sql
+    assert ('"available_count" = EXCLUDED."available_count" '
+            'WHERE "inventory_items"."originator_nation" IS NULL '
+            "RETURNING 1)") in sql
+
+
+def test_held_cte_leaves_the_three_counts_alone(monkeypatch):
+    monkeypatch.setattr("persistence.postgres.PROJECTOR_LABEL_APPEND", False)
+    sql = PostgresPool.build_sql(_inv_write())
+    assert sql.endswith(
+        "SELECT (SELECT count(*) FROM lab) AS lab_rows, "
+        "(SELECT count(*) FROM lab "
+        "WHERE COALESCE(originator_nation, '') <> '') AS labelled_rows, "
+        "(SELECT count(*) FROM ins) AS inserted_rows")
+
+
+def test_inventory_release_sql_switch_off(monkeypatch):
+    monkeypatch.setattr("persistence.postgres.PROJECTOR_LABEL_APPEND", False)
+    assert PostgresPool.build_inventory_release_sql() == (
+        'UPDATE "inventory_items" i SET '
+        '"originator_nation" = l."originator_nation", '
+        "\"releasable_to\" = COALESCE(l.\"releasable_to\", '{}'::text[]) "
+        'FROM "telemetry_latest_state" l '
+        'WHERE i."asset_id" = l."asset_id" '
+        'AND i."originator_nation" IS NULL '
+        "AND COALESCE(l.\"originator_nation\", '') <> ''"
+    )
+
+
+def test_inventory_release_sql_switch_on(monkeypatch):
+    from persistence.postgres import label_copy_key_sql
+    monkeypatch.setattr("persistence.postgres.PROJECTOR_LABEL_APPEND", True)
+    sql = PostgresPool.build_inventory_release_sql()
+    key = label_copy_key_sql('l."label"', 'l."label_key"')
+    assert f'"label" = l."label", "label_key" = {key} FROM' in sql
+    assert ("AND (i.\"label_key\" IS NULL OR i.\"label_key\" IN "
+            "('refused:no_label_record', "
+            "'refused:label_record_unlabelled'))") in sql
+    assert "updated_at" not in sql
+    assert "DELETE" not in sql
+
+
+def test_labelled_upsert_binds_the_row_then_the_asset_id():
+    assert PostgresPool._bind_values(_inv_write()) == ["a1:L1", "a1", 3, "a1"]
+
+
+def test_labelled_upsert_refusals(monkeypatch):
+    monkeypatch.setattr("persistence.postgres.PROJECTOR_LABEL_APPEND", True)
+    from persistence import Revive
+    revive = Revive(column="status", from_values=["x"], to_value="y",
+                    at_column="at", at_from="t")
+    with pytest.raises(ValueError):
+        PostgresPool.build_sql(_inv_write(
+            revive=revive, row={"id": "i", "t": 1}))
+    with pytest.raises(ValueError):
+        PostgresPool.build_sql(_inv_write(sticky_label=True))
+    # a row archive_to itself would accept: the refusal is the combination's
+    with pytest.raises(ValueError, match="must not use archive_to"):
+        PostgresPool.build_sql(_inv_write(
+            archive_to="inventory_items_history",
+            row={"id": "a1:L1", "asset_id": "a1", "declared_at": "t"}))
+    for extra in ("originator_nation", "releasable_to", "label_key", "label"):
+        with pytest.raises(ValueError):
+            PostgresPool.build_sql(_inv_write(row={"id": "i", extra: None}))
 
 
 def test_labelled_append_outcome_from_the_three_counts():

@@ -29,6 +29,7 @@ from . import (
     region_fleet_summary,
     region_top_factors,
     region_wear_trends,
+    site_declaration,
     tactical_events,
     telemetry_latest,
     telemetry_windows,
@@ -56,6 +57,8 @@ _REGISTRY: dict[str, Handler] = {
     "parts_availability": parts_availability.handle,
     # mode "custom" — owns its own Postgres I/O; see module docstring above.
     "effector_launch": effector_launch.handle,
+    # ADR-0055 section 1a; loaded only with PROJECTOR_SITE_DECLARATIONS=1.
+    "site_declaration": site_declaration.handle,
     # mode "custom" — in-flight munition tracks (ADR-0049); see its docstring.
     "munition_track": munition_track.handle,
     # ADR-0050 declare-and-expect; pure upserts, never pruned.

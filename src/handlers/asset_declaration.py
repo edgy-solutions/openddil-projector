@@ -15,6 +15,13 @@ of strings; stored as jsonb, absent -> NULL, never []) and `declared_under`
 With the gate off the row has neither key.
 
 `serial` and `baseline_id` of null / "" / "none" are stored as NULL.
+Gate on, `source` may also be "amend-dims": a full declaration record plus
+`reason` (non-empty string, required, else missing_field naming only the
+field). The Write is the same upsert; with the gate on every Write carries
+archive_to="asset_declaration_history", so a record that replaces a stored
+row with an older declared_at copies that row there first. `reason` is
+stored in amend_reason (the amend's reason, else NULL).
+
 Not pruned: the table has no asset_ttl_hours entry.
 """
 from __future__ import annotations
@@ -31,6 +38,8 @@ LABEL = "asset_declaration"
 # Read once at import, like the other env settings in handlers/base.py.
 DECLARATION_DIMS = os.getenv("PROJECTOR_DECLARATION_DIMS", "") == "1"
 SOURCES = ("declare", "expect-confirm")
+AMEND_SOURCE = "amend-dims"
+HISTORY_TABLE = "asset_declaration_history"
 _REQUIRED = ("asset_id", "unit", "originator_nation", "declared_by",
              "edge_id", "owning_tier")
 
@@ -56,7 +65,8 @@ def validate_declaration(decoded: dict[str, Any], label: str):
         if not _nonempty_str(decoded.get(col)):
             refuse_row(label, "missing_field", f"{col}={decoded.get(col)!r}")
             return None
-    if decoded.get("source") not in SOURCES:
+    allowed = SOURCES + (AMEND_SOURCE,) if DECLARATION_DIMS else SOURCES
+    if decoded.get("source") not in allowed:
         refuse_row(label, "bad_source", f"source={decoded.get('source')!r}")
         return None
     declared_at = parse_timestamp(decoded.get("declared_at"))
@@ -120,6 +130,14 @@ def handle(key: str, decoded: dict[str, Any]) -> Write | None:
         # a redeclaration without dims must overwrite (not keep) stale dims.
         row["dims"] = dims
         row["declared_under"] = none_if_unset(decoded.get("declared_under"))
+        reason = None
+        if decoded["source"] == AMEND_SOURCE:
+            reason = decoded.get("reason")
+            if not _nonempty_str(reason):
+                refuse_row(LABEL, "missing_field", "reason")
+                return None
+        row["amend_reason"] = reason
     return Write(table=TABLE, mode="upsert",
                  key_columns=["asset_id"], row=row,
-                 jsonb_columns={"dims"} if DECLARATION_DIMS else set())
+                 jsonb_columns={"dims"} if DECLARATION_DIMS else set(),
+                 archive_to=HISTORY_TABLE if DECLARATION_DIMS else None)

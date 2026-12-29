@@ -831,6 +831,47 @@ def test_element_inventory_nested_provenance_labels_carried():
     assert write.row["releasable_to"] == ["BDR"]
 
 
+def test_element_inventory_switch_off_is_not_record_labelled():
+    write = _inventory(originator_nation="ATL", releasable_to=[])
+    assert write.labels_from_record is None
+
+
+# -- element inventory rows, PROJECTOR_INVENTORY_LABEL_FROM_RECORD on -----------
+# The row is labelled from this tier's record of the asset, not the envelope.
+
+def _inventory_on(monkeypatch, **extra):
+    monkeypatch.setattr(
+        "handlers.asset_element_inventory.PROJECTOR_INVENTORY_LABEL_FROM_RECORD",
+        True)
+    decoded = {"asset_id": "A1", "layer_name": "L1", **extra}
+    return get_handler("asset_element_inventory")("A1", decoded)
+
+
+def test_element_inventory_is_labelled_from_the_record(monkeypatch):
+    write = _inventory_on(monkeypatch)
+    assert write.labels_from_record == "A1"
+    assert write.mode == "upsert"
+    assert write.key_columns == ["id"]
+
+
+_LABEL_KEYS = ("originator_nation", "releasable_to", "label_key", "label")
+
+
+def test_element_inventory_top_level_labels_ignored(monkeypatch):
+    write = _inventory_on(monkeypatch, originator_nation="ATL",
+                          releasable_to=["BDR"], label_key="k", label={"a": 1})
+    assert not any(k in write.row for k in _LABEL_KEYS)
+    assert write.labels_from_record == "A1"
+
+
+def test_element_inventory_nested_provenance_labels_ignored(monkeypatch):
+    write = _inventory_on(monkeypatch, provenance={
+        "originator_nation": "ATL", "releasable_to": ["BDR"],
+        "label_key": "k", "label": {"a": 1}})
+    assert not any(k in write.row for k in _LABEL_KEYS)
+    assert write.labels_from_record == "A1"
+
+
 # -- telemetry_latest: a deactivated asset returns when it reappears ----------
 
 _KIN = {"position": {"ecef": {"x": {"value": 1.0, "unit": "m"}}}}
