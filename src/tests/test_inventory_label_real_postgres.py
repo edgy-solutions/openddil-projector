@@ -262,3 +262,56 @@ async def test_switch_on_the_row_takes_the_records_label_and_key(pool, monkeypat
     assert len(rows) == 1
     assert rows[0]["label_key"] == "k-1"
     assert json.loads(rows[0]["label"]) == body
+
+
+async def test_a_held_row_then_a_labelled_row_for_one_asset(pool):
+    # The retry-by-resend story: the first envelope finds no record and is
+    # held, stored as a hidden row (no nation, releasable to nobody); the
+    # record arrives; the next envelope for the same asset releases that one
+    # row, with the record's label and its own counts.
+    assert await pool.execute(_write(5)) == "no_label_record"
+    held = await _rows(pool)
+    assert [(r["available_count"], r["originator_nation"], r["releasable_to"])
+            for r in held] == [(5, None, [])]
+    await _record(pool, "asset-a", "ATL", ["BDR"])
+    assert await pool.execute(_write(7)) == "inserted"
+    rows = await _rows(pool)
+    assert len(rows) == 1
+    assert rows[0]["available_count"] == 7
+    assert rows[0]["originator_nation"] == "ATL"
+    assert rows[0]["releasable_to"] == ["BDR"]
+
+
+async def test_held_on_an_unlabelled_record_then_labelled_for_one_asset(pool):
+    await _record(pool, "asset-a", None, None)
+    assert await pool.execute(_write(5)) == "label_record_unlabelled"
+    assert await pool.execute(_write(6)) == "label_record_unlabelled"
+    assert [(r["available_count"], r["originator_nation"], r["releasable_to"])
+            for r in await _rows(pool)] == [(6, None, [])]
+    await _set_record(pool, "asset-a", "ATL", ["BDR"])
+    assert await pool.execute(_write(8)) == "inserted"
+    rows = await _rows(pool)
+    assert [(r["available_count"], r["originator_nation"]) for r in rows] == [(8, "ATL")]
+
+
+async def test_a_held_row_does_not_hold_another_asset(pool):
+    await _record(pool, "asset-b", "ATL", None)
+    assert await pool.execute(_write(5, asset="asset-a")) == "no_label_record"
+    assert await pool.execute(_write(6, asset="asset-b")) == "inserted"
+    rows = await _rows(pool)
+    # asset-a's held row is stored hidden; asset-b's is written and visible.
+    assert sorted((r["available_count"], r["originator_nation"]) for r in rows) == [
+        (5, None), (6, "ATL")]
+    assert [r["available_count"] for r in rows if r["originator_nation"]] == [6]
+
+
+async def test_a_stored_row_is_held_then_refreshed_when_the_record_is_labelled_again(pool):
+    await _record(pool, "asset-a", "ATL", ["BDR"])
+    await pool.execute(_write(5))
+    await _set_record(pool, "asset-a", None, None)
+    assert await pool.execute(_write(9)) == "label_record_unlabelled"
+    assert [r["available_count"] for r in await _rows(pool)] == [5]
+    await _set_record(pool, "asset-a", "CND", ["BDR"])
+    assert await pool.execute(_write(11)) == "inserted"
+    rows = await _rows(pool)
+    assert [(r["available_count"], r["originator_nation"]) for r in rows] == [(11, "CND")]
